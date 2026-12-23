@@ -55,10 +55,14 @@ pub struct Compiler {
 /// A file's identity for as long as nobody writes to it.
 type FileId = (u64, u64, u64, i64, i64);
 
+/// The result of a shared compile. `None` if the file turned out to read others while it is
+/// elaborated: then everyone has to compile it in their own project.
+type Compiled = Option<Arc<Outcome>>;
+
 #[derive(Default)]
 struct Job {
     waiting: AtomicUsize,
-    done: Mutex<Option<Result<Arc<Outcome>, String>>>,
+    done: Mutex<Option<Result<Compiled, String>>>,
     signal: Condvar,
 }
 
@@ -68,10 +72,21 @@ struct Outcome {
     stdout: String,
     stderr: String,
     seconds: f64,
-    /// Output files by tag, as named in the directory of the tag.
-    files: Vec<(String, String)>,
+    /// Output files: tag, name in the directory of the tag, digest.
+    files: Vec<(String, String, String)>,
     #[serde(skip)]
     dir: PathBuf,
+    /// Not in the store: deleted with this value.
+    #[serde(skip)]
+    private: bool,
+}
+
+impl Drop for Outcome {
+    fn drop(&mut self) {
+        if self.private {
+            let _ = deps::remove_tree(&self.dir);
+        }
+    }
 }
 
 /// A module compile as Lake asks for it.
@@ -89,8 +104,10 @@ struct Plan {
     /// Names the saved state this compile may use: everything but the text and the imports.
     slot: String,
     sight: Sight,
-    /// Digest of the project's files; what a compile that may read them depends on.
-    tree: String,
+    /// The setup file and its place in the project.
+    setup: (String, Vec<u8>),
+    /// The imports in the project, by path in it: the digests that went into the key.
+    inputs: BTreeMap<String, String>,
 }
 
 /// Lean is told where outputs go with these, all taking a value.
@@ -129,7 +146,7 @@ impl Compiler {
     }
 
     pub fn scratch(&self) -> Result<Scratch> {
-        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        let n = self.number();
         let dir = self.config.data_dir.join("run").join(n.to_string());
         fs::create_dir_all(dir.join("tmp"))?;
         Ok(Scratch(dir))
@@ -185,11 +202,19 @@ impl Compiler {
         };
         let mut args = call.args.clone();
         let mut resumed = false;
+        // A state is only good for the imports it was made with, and this run reads them from the
+        // project. So nothing in this checkout may replace them before it is over.
+        let mut loading = None;
+        let taken = format!("run-{}", self.number());
+        let taken_dir = cmd.workspace.dir.join("state").join(&taken);
         if let Some(plan) = &check {
-            if self.usable(cmd, &plan.slot) {
-                args.push(format!("--incr-load={STATE}/{}/state", plan.slot));
+            loading = Some(cmd.workspace.loading());
+            if self.take_state(cmd, &plan.slot, &taken_dir, None) {
+                args.push(format!("--incr-load={STATE}/{taken}/state"));
                 self.counters.resumed.fetch_add(1, Ordering::Relaxed);
                 resumed = true;
+            } else {
+                loading = None;
             }
         }
         self.counters.compiled.fetch_add(1, Ordering::Relaxed);
@@ -204,6 +229,10 @@ impl Compiler {
         let _ = stream.read(&mut [0u8; 1]);
         permit.unwatch();
         let seconds = started.elapsed().as_secs_f64();
+        drop(loading);
+        if resumed {
+            let _ = deps::remove_tree(&taken_dir);
+        }
         permit.record(!resumed);
         drop(permit);
         if let Some(plan) = check {
@@ -259,7 +288,8 @@ impl Compiler {
             key: String::new(),
             slot,
             sight: Sight::Project,
-            tree: String::new(),
+            setup: Default::default(),
+            inputs: BTreeMap::new(),
         })
     }
 
@@ -300,7 +330,12 @@ impl Compiler {
         let place = |p: &str| cmd.view.place(p).with_context(|| format!("{p} is outside the project"));
         // A linked source file is Lake's to deal with; compiling it in place always works.
         let Ok(text) = place(&source)?.read() else { return Ok(None) };
-        let setup: serde_json::Value = serde_json::from_slice(&place(&setup)?.read()?).context("setup file")?;
+        let Place::Open(root, setup_rel) = place(&setup)? else { return Ok(None) };
+        if root != cmd.view.host {
+            return Ok(None);
+        }
+        let setup_text = safefs::read(&root, &setup_rel)?;
+        let setup: serde_json::Value = serde_json::from_slice(&setup_text).context("setup file")?;
         let module = setup.get("name").and_then(|n| n.as_str()).unwrap_or(&source).to_string();
 
         let mut h = blake3::Hasher::new();
@@ -308,7 +343,7 @@ impl Compiler {
             h.update(&(bytes.len() as u64).to_le_bytes());
             h.update(bytes);
         };
-        put(b"compile 1");
+        put(b"compile 2");
         put(cmd.toolchain.id.as_bytes());
         put(call.cwd.as_bytes());
         for a in &args {
@@ -323,20 +358,30 @@ impl Compiler {
         put(serde_json::to_string(&setup)?.as_bytes());
         let mut files = vec![];
         paths(&setup, &mut files);
+        let mut inputs = BTreeMap::new();
         for f in files {
-            let Some(digest) = self.digest(cmd, f) else { return Ok(None) };
+            let digest = match cmd.view.place(f) {
+                Some(Place::Open(root, rel)) if root == cmd.view.host => {
+                    let Some(digest) = self.object(&root, &rel) else { return Ok(None) };
+                    inputs.insert(rel, hex(&digest));
+                    digest
+                }
+                Some(Place::Fixed(_)) => match self.digest(cmd, f) {
+                    Some(digest) => digest,
+                    None => return Ok(None),
+                },
+                _ => return Ok(None),
+            };
             put(&digest);
         }
         let text_ref = String::from_utf8_lossy(&text);
         let sight = if reads_files(&text_ref) { Sight::Project } else { Sight::Declared };
-        let tree = wire::tree_digest(&cmd.workspace.lock().tree);
         let key = h.finalize().to_hex().to_string();
         let mut plain = setup.clone();
         if let Some(o) = plain.as_object_mut() {
             o.remove("importArts");
         }
         let slot = slot(cmd, &source, &rest, &call.env, serde_json::to_string(&plain)?.as_bytes());
-        let key = if sight == Sight::Project { with(&key, &tree) } else { key };
         Ok(Some(Plan {
             module,
             source,
@@ -348,7 +393,8 @@ impl Compiler {
             key,
             slot,
             sight,
-            tree,
+            setup: (setup_rel, setup_text),
+            inputs,
         }))
     }
 
@@ -362,17 +408,60 @@ impl Compiler {
         }
         let path = place.path();
         let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
-        let id = (meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
+        let id = file_id(&meta);
         if let Some(d) = self.files.lock().unwrap().get(&id) {
             return Some(*d);
         }
         let digest = *blake3::hash(&place.read().ok()?).as_bytes();
+        self.remember(id, digest);
+        Some(digest)
+    }
+
+    /// Keeps the content a project's file has now under its digest. Compiles read this and not the
+    /// project's file, which another command in the same checkout may replace at any time.
+    fn object(&self, root: &Path, rel: &str) -> Option<Digest> {
+        let id = file_id(&fs::symlink_metadata(root.join(rel)).ok().filter(|m| m.is_file())?);
+        if let Some(d) = self.files.lock().unwrap().get(&id).copied() {
+            if self.object_path(&hex(&d)).is_file() {
+                return Some(d);
+            }
+        }
+        let data = safefs::read(root, rel).ok()?;
+        let digest = *blake3::hash(&data).as_bytes();
+        let path = self.object_path(&hex(&digest));
+        if !path.is_file() {
+            let tmp = self.config.data_dir.join("run").join(format!("object-{}", self.number()));
+            fs::write(&tmp, &data).ok()?;
+            self.keep(&tmp, &path).ok()?;
+        }
+        // The digest is of what was read, which need not be what `id` stood for.
+        let now = fs::symlink_metadata(root.join(rel)).ok()?;
+        if file_id(&now) == id {
+            self.remember(id, digest);
+        }
+        Some(digest)
+    }
+
+    fn keep(&self, file: &Path, object: &Path) -> Result<()> {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o444))?;
+        fs::create_dir_all(object.parent().unwrap())?;
+        Ok(fs::rename(file, object)?)
+    }
+
+    fn object_path(&self, digest: &str) -> PathBuf {
+        self.config.data_dir.join("objects").join(&digest[..2]).join(&digest[2..])
+    }
+
+    fn number(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn remember(&self, id: FileId, digest: Digest) {
         let mut files = self.files.lock().unwrap();
         if files.len() > 2_000_000 {
             files.clear();
         }
         files.insert(id, digest);
-        Some(digest)
     }
 
     fn result_dir(&self, key: &str) -> PathBuf {
@@ -396,15 +485,31 @@ impl Compiler {
         mut plan: Plan,
         gone: &dyn Fn() -> bool,
     ) -> Result<Option<(Arc<Outcome>, Vec<(&'static str, String)>)>> {
-        // An earlier compile found out that this file reads others.
-        if plan.sight == Sight::Declared && self.result_dir(&plan.key).join("reads-files").exists() {
-            plan.key = with(&plan.key, &plan.tree);
-            plan.sight = Sight::Project;
-        }
         let outputs = plan.outputs.clone();
+        if plan.sight == Sight::Declared && !self.result_dir(&plan.key).join("reads-files").exists() {
+            match self.compile_shared(cmd, clone(&plan), gone)? {
+                None => return Ok(None),
+                Some(Some(outcome)) => return Ok(Some((outcome, outputs))),
+                Some(None) => {}
+            }
+        }
+        // It may read anything in the project, so its result says nothing about other projects.
+        plan.sight = Sight::Project;
+        plan.key = format!("{}-{}", &plan.key[..16], self.number());
+        let outcome = self.compile_shared(cmd, plan, gone)?;
+        Ok(outcome.flatten().map(|o| (o, outputs)))
+    }
+
+    /// `None` if `gone`.
+    fn compile_shared(
+        self: &Arc<Self>,
+        cmd: &Arc<Cmd>,
+        plan: Plan,
+        gone: &dyn Fn() -> bool,
+    ) -> Result<Option<Compiled>> {
         if let Some(found) = self.stored(&plan.key) {
             self.counters.from_results.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some((found, outputs)));
+            return Ok(Some(Some(found)));
         }
         let key = plan.key.clone();
         let job = {
@@ -455,13 +560,13 @@ impl Compiler {
         job.waiting.fetch_sub(1, Ordering::SeqCst);
         match result {
             None => Ok(None),
-            Some(Ok(outcome)) => Ok(Some((outcome, outputs))),
+            Some(Ok(compiled)) => Ok(Some(compiled)),
             Some(Err(e)) => bail!("{e}"),
         }
     }
 
     /// Runs a compile to its end, on behalf of everyone waiting for it.
-    fn lead(self: &Arc<Self>, cmd: &Arc<Cmd>, mut plan: Plan, job: &Job) -> Result<Arc<Outcome>> {
+    fn lead(self: &Arc<Self>, cmd: &Arc<Cmd>, plan: Plan, job: &Job) -> Result<Compiled> {
         let name = format!("build:{}", plan.module);
         let mut attempts = 0;
         loop {
@@ -475,8 +580,11 @@ impl Compiler {
             let cancelled = || job.waiting.load(Ordering::SeqCst) == 0;
             let permit = self.scheduler.acquire(request, &cancelled).context("cancelled")?;
             let scratch = self.scratch()?;
-            let resumed = cmd.toolchain.saves_state && plan.sight == Sight::Declared && self.usable(cmd, &plan.slot);
-            let load = resumed.then(|| format!("--incr-load={STATE}/{}/state", plan.slot));
+            let state = scratch.0.join("state");
+            let resumed = cmd.toolchain.saves_state
+                && plan.sight == Sight::Declared
+                && self.take_state(cmd, &plan.slot, &state, Some(&plan.inputs));
+            let load = resumed.then(|| format!("--incr-load={STATE}/state"));
             let ran = self.run(cmd, &plan, &scratch, load, &permit, &cancelled)?;
             if cancelled() {
                 bail!("cancelled");
@@ -491,38 +599,63 @@ impl Compiler {
                     continue;
                 }
                 // Not a property of the inputs, so not to be remembered.
-                return Ok(Arc::new(Outcome {
+                return Ok(Some(Arc::new(Outcome {
                     code: 137,
                     stdout: ran.stdout,
                     stderr: format!("{}lean was killed, probably because it used too much memory\n", ran.stderr),
                     seconds: ran.seconds,
                     files: vec![],
                     dir: PathBuf::new(),
-                }));
+                    private: false,
+                })));
             };
             let missing = |s: &str| s.to_lowercase().contains("no such file or directory");
             if code != 0 && plan.sight == Sight::Declared && (missing(&ran.stdout) || missing(&ran.stderr)) {
                 let dir = self.result_dir(&plan.key);
                 fs::create_dir_all(&dir)?;
                 fs::write(dir.join("reads-files"), "")?;
-                plan.key = with(&plan.key, &plan.tree);
-                plan.sight = Sight::Project;
-                if let Some(found) = self.stored(&plan.key) {
-                    return Ok(found);
-                }
-                continue;
+                return Ok(None);
             }
             self.counters.compiled.fetch_add(1, Ordering::Relaxed);
             if resumed {
                 self.counters.resumed.fetch_add(1, Ordering::Relaxed);
             }
-            let share = !resumed || self.config.share_incremental;
+            let share = plan.sight == Sight::Declared && (!resumed || self.config.share_incremental);
             let outcome = self.store(&plan.key, code, &ran, &scratch, share)?;
             if plan.sight == Sight::Declared {
                 self.save_later(cmd, plan, ran.seconds, resumed);
             }
-            return Ok(outcome);
+            return Ok(Some(outcome));
         }
+    }
+
+    /// The project as this compile may see it: its imports as they were when the key was made.
+    fn freeze(&self, cmd: &Cmd, plan: &Plan, to: &Path) -> Result<()> {
+        fs::create_dir_all(to)?;
+        for (rel, digest) in &plan.inputs {
+            let path = to.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            let object = self.object_path(digest);
+            if fs::hard_link(&object, &path).is_err() {
+                fs::copy(&object, &path).with_context(|| format!("the stored copy of {rel}"))?;
+            }
+        }
+        let setup = to.join(&plan.setup.0);
+        fs::create_dir_all(setup.parent().unwrap())?;
+        fs::write(setup, &plan.setup.1)?;
+        // Places to mount on.
+        for name in cmd.view.packages.keys() {
+            fs::create_dir_all(to.join(".lake/packages").join(name))?;
+        }
+        let below = |p: &str| p.strip_prefix(&cmd.view.root)?.strip_prefix('/').map(|r| to.join(r));
+        if let Some(cwd) = below(&plan.cwd) {
+            fs::create_dir_all(cwd)?;
+        }
+        if let Some(source) = below(&plan.source) {
+            fs::create_dir_all(source.parent().unwrap())?;
+            fs::write(source, "")?;
+        }
+        Ok(())
     }
 
     fn run(
@@ -545,9 +678,14 @@ impl Compiler {
         // The copy takes the place of these files, whose originals go away with the command.
         view.extra.clear();
         let mut b = Bwrap::new(&self.config, false);
+        if plan.sight == Sight::Declared {
+            view.host = scratch.0.join("frozen");
+            self.freeze(cmd, plan, &view.host)?;
+        }
         b.view(&view, plan.sight, Some((&plan.source, &copy)));
         b.bind(true, &out, OUT);
-        b.bind(state.is_none(), &cmd.workspace.dir.join("state"), STATE);
+        fs::create_dir_all(scratch.0.join("state"))?;
+        b.bind(state.is_none(), &scratch.0.join("state"), STATE);
         for (k, v) in &plan.env {
             b.env(k, v);
         }
@@ -595,9 +733,14 @@ impl Compiler {
         for (_, tag) in OUTPUTS {
             for f in fs::read_dir(out.join(tag))?.flatten() {
                 if f.file_type()?.is_file() {
-                    // Shared from now on, by hard links.
+                    let digest = blake3::hash(&fs::read(f.path())?).to_hex().to_string();
                     fs::set_permissions(f.path(), fs::Permissions::from_mode(0o444))?;
-                    files.push((tag.to_string(), f.file_name().to_string_lossy().into_owned()));
+                    let object = self.object_path(&digest);
+                    if share && !object.exists() {
+                        fs::create_dir_all(object.parent().unwrap())?;
+                        let _ = fs::hard_link(f.path(), object);
+                    }
+                    files.push((tag.to_string(), f.file_name().to_string_lossy().into_owned(), digest));
                 }
             }
         }
@@ -608,16 +751,13 @@ impl Compiler {
             seconds: ran.seconds,
             files,
             dir: PathBuf::new(),
+            private: !share,
         };
         fs::write(out.join("outcome.json"), serde_json::to_vec(&outcome)?)?;
         let dir = if share {
             self.result_dir(key)
         } else {
-            self.config.data_dir.join("private").join(format!(
-                "{}-{}",
-                &key[..16],
-                self.next.fetch_add(1, Ordering::Relaxed)
-            ))
+            self.config.data_dir.join("private").join(format!("{}-{}", &key[..16], self.number()))
         };
         fs::create_dir_all(dir.parent().unwrap())?;
         if fs::rename(&out, &dir).is_err() && !dir.join("outcome.json").exists() {
@@ -629,14 +769,20 @@ impl Compiler {
         Ok(Arc::new(outcome))
     }
 
+    /// Copies the outputs into the project. Not links: a command may do anything to the project's
+    /// files, and the stored ones are everybody's.
     fn install(&self, cmd: &Cmd, outcome: &Outcome, outputs: &[(&'static str, String)]) -> Result<()> {
+        let _nobody_loads = cmd.workspace.replacing();
         for (tag, to) in outputs {
             let (parent, _) = to.rsplit_once('/').context("output path")?;
-            for (_, name) in outcome.files.iter().filter(|(t, _)| t == tag) {
+            for (_, name, digest) in outcome.files.iter().filter(|(t, ..)| t == tag) {
                 let to = format!("{parent}/{name}");
                 match cmd.view.place(&to) {
-                    Some(Place::Open(root, rel)) => safefs::hard_link(&root, &rel, &outcome.dir.join(tag).join(name))
-                        .with_context(|| format!("writing {to}"))?,
+                    Some(Place::Open(root, rel)) => {
+                        let data = fs::read(outcome.dir.join(tag).join(name))?;
+                        let meta = safefs::write(&root, &rel, &data, false).with_context(|| format!("writing {to}"))?;
+                        self.remember(file_id(&meta), *blake3::Hash::from_hex(digest)?.as_bytes());
+                    }
                     _ => bail!("cannot write {to}: this package is finished and shared"),
                 }
             }
@@ -648,23 +794,40 @@ impl Compiler {
         cmd.workspace.dir.join("state").join(slot)
     }
 
-    /// Whether a saved state exists and everything it was built on is unchanged. A state points
-    /// into the compiled files of its imports, so using it with others would be unsound.
-    fn usable(&self, cmd: &Cmd, slot: &str) -> bool {
+    /// Links a saved state to `to` if it fits the imports. From then on nobody replaces it.
+    fn take_state(&self, cmd: &Cmd, slot: &str, to: &Path, inputs: Option<&BTreeMap<String, String>>) -> bool {
         let dir = self.state_dir(cmd, slot);
-        let Ok(saved) = fs::read_to_string(dir.join("imports")) else { return false };
-        let fits = self.state_imports(cmd, &dir).is_some_and(|(now, _)| now == saved);
-        if fits {
-            deps::touch(&dir.join("imports"));
-        } else {
-            let _ = deps::remove_tree(&dir);
+        let _held = cmd.workspace.states();
+        if !dir.join("imports").is_file() {
+            return false;
         }
-        fits
+        if !self.usable(cmd, &dir, inputs) {
+            let _ = deps::remove_tree(&dir);
+            return false;
+        }
+        deps::touch(&dir.join("imports"));
+        let link = || -> std::io::Result<()> {
+            fs::create_dir_all(to)?;
+            ["state", "state.deps"].iter().try_for_each(|f| fs::hard_link(dir.join(f), to.join(f)))
+        };
+        link().is_ok()
     }
 
-    /// Digest of the files a saved state refers to, and the latest change among those that can
-    /// change.
-    fn state_imports(&self, cmd: &Cmd, dir: &Path) -> Option<(String, SystemTime)> {
+    /// Whether everything a saved state was built on is unchanged. A state points into the compiled
+    /// files of its imports, so using it with others would be unsound.
+    fn usable(&self, cmd: &Cmd, dir: &Path, inputs: Option<&BTreeMap<String, String>>) -> bool {
+        let Ok(saved) = fs::read_to_string(dir.join("imports")) else { return false };
+        self.state_imports(cmd, dir, inputs).is_some_and(|(now, _)| now == saved)
+    }
+
+    /// Digest of the files a saved state refers to, taken from `inputs` or else from the project as
+    /// it is now, and the latest change among those that can change.
+    fn state_imports(
+        &self,
+        cmd: &Cmd,
+        dir: &Path,
+        inputs: Option<&BTreeMap<String, String>>,
+    ) -> Option<(String, SystemTime)> {
         let deps: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("state.deps")).ok()?).ok()?;
         let mut files = vec![];
         paths(&deps, &mut files);
@@ -672,8 +835,13 @@ impl Compiler {
         let mut latest = SystemTime::UNIX_EPOCH;
         for f in files.into_iter().filter(|f| !f.starts_with(TOOLCHAIN)) {
             h.update(f.as_bytes());
-            h.update(&self.digest(cmd, f)?);
-            if let Place::Open(root, rel) = cmd.view.place(f)? {
+            let place = cmd.view.place(f)?;
+            if let (Some(inputs), Place::Open(_, rel)) = (inputs, &place) {
+                h.update(inputs.get(rel)?.as_bytes());
+                continue;
+            }
+            h.update(hex(&self.digest(cmd, f)?).as_bytes());
+            if let Place::Open(root, rel) = place {
                 let m = fs::metadata(root.join(rel)).ok()?;
                 let changed = SystemTime::UNIX_EPOCH + Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32);
                 latest = latest.max(changed);
@@ -689,7 +857,11 @@ impl Compiler {
         let edited = rel.is_empty() || plan.outputs.is_empty() || cmd.workspace.lock().touched.contains(rel);
         // Loading a state takes about a second; a short run gains nothing.
         let worthwhile = seconds > 2.0;
-        if !cmd.toolchain.saves_state || !edited || !worthwhile || (!resumed && self.usable(cmd, &plan.slot)) {
+        let exists = || {
+            let _held = cmd.workspace.states();
+            self.usable(cmd, &self.state_dir(cmd, &plan.slot), inputs_of(&plan))
+        };
+        if !cmd.toolchain.saves_state || !edited || !worthwhile || (!resumed && exists()) {
             return;
         }
         let (this, cmd) = (self.clone(), cmd.clone());
@@ -718,31 +890,30 @@ impl Compiler {
         };
         let Some(permit) = self.scheduler.acquire(request, &stale) else { return Ok(()) };
         let scratch = self.scratch()?;
-        let part = format!("{}.part", plan.slot);
-        let dir = self.state_dir(cmd, &part);
-        let _ = deps::remove_tree(&dir);
-        fs::create_dir_all(&dir)?;
         let began = SystemTime::now();
-        // Mounted writable, unlike for a run that loads a state.
-        let ran = self.save_run(cmd, plan, &scratch, &part, &permit);
+        let ran = self.save_run(cmd, plan, &scratch, &permit);
         permit.record(ran.as_ref().is_ok_and(|r| r.code.is_some()));
         drop(permit);
-        let complete = ran?.code.is_some() && dir.join("state.deps").is_file();
-        let imports = self.state_imports(cmd, &dir).filter(|_| complete);
-        match imports {
+        let dir = scratch.0.join("state");
+        if ran?.code.is_none() || !dir.join("state.deps").is_file() {
+            return Ok(());
+        }
+        match self.state_imports(cmd, &dir, inputs_of(plan)) {
             Some((digest, latest)) if latest < began => {
                 fs::write(dir.join("imports"), digest)?;
                 let to = self.state_dir(cmd, &plan.slot);
-                let _ = deps::remove_tree(&to);
+                let _held = cmd.workspace.states();
+                deps::remove_tree(&to)?;
+                fs::create_dir_all(to.parent().unwrap())?;
                 fs::rename(&dir, &to)?;
                 self.counters.states_saved.fetch_add(1, Ordering::Relaxed);
             }
-            _ => deps::remove_tree(&dir)?,
+            _ => {}
         }
         Ok(())
     }
 
-    fn save_run(&self, cmd: &Cmd, plan: &Plan, scratch: &Scratch, part: &str, permit: &Permit) -> Result<Ran> {
+    fn save_run(&self, cmd: &Cmd, plan: &Plan, scratch: &Scratch, permit: &Permit) -> Result<Ran> {
         // Without the outputs: only the state is wanted.
         let mut args = vec![];
         let mut it = plan.args.iter();
@@ -753,7 +924,7 @@ impl Compiler {
                 args.push(a.clone());
             }
         }
-        args.push(format!("--incr-save={STATE}/{part}/state"));
+        args.push(format!("--incr-save={STATE}/state"));
         let plan = Plan { args, ..clone(plan) };
         self.run(cmd, &plan, scratch, None, permit, &|| false)
     }
@@ -764,14 +935,15 @@ fn clone(p: &Plan) -> Plan {
         module: p.module.clone(),
         source: p.source.clone(),
         text: p.text.clone(),
-        args: vec![],
-        outputs: vec![],
+        args: p.args.clone(),
+        outputs: p.outputs.clone(),
         env: p.env.clone(),
         cwd: p.cwd.clone(),
         key: p.key.clone(),
         slot: p.slot.clone(),
         sight: p.sight,
-        tree: p.tree.clone(),
+        setup: p.setup.clone(),
+        inputs: p.inputs.clone(),
     }
 }
 
@@ -809,8 +981,17 @@ fn slot(cmd: &Cmd, source: &str, args: &[&str], env: &BTreeMap<String, String>, 
     h.finalize().to_hex()[..32].to_string()
 }
 
-fn with(key: &str, tree: &str) -> String {
-    blake3::hash(format!("{key} reads {tree}").as_bytes()).to_hex().to_string()
+/// The frozen imports of a compile. `None` for a plain check, which reads the project's.
+fn inputs_of(plan: &Plan) -> Option<&BTreeMap<String, String>> {
+    (plan.sight == Sight::Declared).then_some(&plan.inputs)
+}
+
+fn hex(digest: &Digest) -> String {
+    blake3::Hash::from(*digest).to_hex().to_string()
+}
+
+fn file_id(m: &fs::Metadata) -> FileId {
+    (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
 }
 
 fn absolute(cwd: &str, path: &str) -> String {

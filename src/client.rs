@@ -98,6 +98,7 @@ fn hello(s: &Settings, status: bool) -> Hello {
         projectless: false,
         extra: vec![],
         tree: String::new(),
+        scanned: 0,
         sources: BTreeMap::new(),
         want_sources: s.sources.unwrap_or(true),
     }
@@ -119,6 +120,7 @@ pub fn run(tool: &str, mut args: Vec<String>) -> Result<i32> {
     let root = root.unwrap_or_else(|| cwd.clone());
 
     let mut index = Index::load(&root, projectless);
+    let scanned = nanos(SystemTime::now());
     let mut tree = if projectless { Tree::new() } else { index.scan(&root)? };
     if toolchain.is_none() {
         toolchain = fs::read_to_string(root.join("lean-toolchain")).ok().map(|t| t.trim().to_string());
@@ -131,6 +133,7 @@ pub fn run(tool: &str, mut args: Vec<String>) -> Result<i32> {
     h.projectless = projectless;
     h.extra = extra_files(&args, &cwd, &root, projectless)?;
     h.tree = wire::tree_digest(&tree);
+    h.scanned = scanned as u64;
     h.sources = held_sources(&root);
     h.argv = std::iter::once(tool.to_string()).chain(args).collect();
     h.env = std::env::vars()
@@ -146,6 +149,7 @@ pub fn run(tool: &str, mut args: Vec<String>) -> Result<i32> {
             return Ok(code);
         }
         // The project was edited while it was sent.
+        h.scanned = nanos(SystemTime::now()) as u64;
         tree = index.scan(&root)?;
         h.tree = wire::tree_digest(&tree);
     }
@@ -279,6 +283,10 @@ fn normal(path: &Path) -> PathBuf {
 #[derive(Default, Serialize, Deserialize)]
 struct Index {
     workspace: String,
+    /// Where this checkout is. A copy of it, in another pod or directory, is another one, even if
+    /// it was copied with this file.
+    #[serde(default)]
+    place: String,
     files: BTreeMap<String, Stamp>,
     #[serde(skip)]
     changed: bool,
@@ -306,7 +314,9 @@ impl Index {
             fs::read(Self::path(root)).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
         };
         index.keep = !projectless;
-        if index.workspace.is_empty() {
+        let place = Self::place(root);
+        if index.workspace.is_empty() || index.place != place {
+            index.place = place;
             let mut noise = [0u8; 16];
             if fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut noise)).is_err() {
                 noise[..4].copy_from_slice(&std::process::id().to_ne_bytes());
@@ -315,6 +325,12 @@ impl Index {
             index.changed = true;
         }
         index
+    }
+
+    fn place(root: &Path) -> String {
+        let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        let id = fs::metadata(root).map_or((0, 0), |m| (m.dev(), m.ino()));
+        format!("{} {} {}", host.trim(), id.0, id.1)
     }
 
     fn save(&self, root: &Path) {
@@ -343,7 +359,7 @@ impl Index {
                 let item = item?;
                 let name = item.file_name();
                 let Some(name) = name.to_str() else { continue };
-                if matches!(name, ".git" | ".lake") {
+                if matches!(name, ".git" | ".lake") || name.starts_with(".lbs-") {
                     continue;
                 }
                 let rel = format!("{prefix}{name}");

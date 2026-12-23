@@ -93,7 +93,7 @@ pub enum Sight {
     Command,
     /// Everything, read-only.
     Project,
-    /// Compiled files and the one source file.
+    /// Only what the compile declares as its inputs; `host` holds nothing else.
     Declared,
 }
 
@@ -166,12 +166,8 @@ impl Bwrap {
             Sight::Command => {
                 self.bind(true, &view.host, &view.root);
             }
-            Sight::Project => {
+            Sight::Project | Sight::Declared => {
                 self.bind(false, &view.host, &view.root);
-            }
-            Sight::Declared => {
-                self.add(["--tmpfs", &view.root]);
-                self.bind(false, &view.host.join(".lake"), &format!("{}/.lake", view.root));
             }
         }
         for (name, dir) in &view.packages {

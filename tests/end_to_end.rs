@@ -46,7 +46,7 @@ impl Server {
         let config = format!(
             "listen = [{address:?}]\ntoken_file = {:?}\ndata_dir = {:?}\ncores = 3\nmemory_mb = 6000\ntoolchain_dirs = [{:?}]\ndefault_toolchain = {:?}\n",
             dir.join("token"),
-            dir.join("data"),
+            dir.join("data-in-a-directory-whose-path-is-longer-than-the-107-bytes-that-fit-into-a-socket-address"),
             toolchains(),
             toolchain()
         );
@@ -333,7 +333,7 @@ fn stopping_a_command_stops_its_work() {
     pod.write("T/A.lean", "#eval (IO.sleep 60123 : IO Unit)\n");
     let (code, _) = pod.run("timeout 3 lake build T.A");
     assert_eq!(code, 124);
-    let data = server.dir.join("data").display().to_string();
+    let data = server.dir.join("data-in").display().to_string();
     let until = Instant::now() + Duration::from_secs(5);
     while server.processes(&format!("bwrap.*{data}")) > 0 {
         assert!(Instant::now() < until, "still running");
@@ -383,6 +383,115 @@ fn strangers_and_servers_that_are_down() {
     assert!(code == 75 && text.contains("language servers"), "{text}");
     let (code, text) = pod.run("cd /tmp && lake new thing && cat thing/lean-toolchain && cd thing && lake build");
     assert_eq!(code, 0, "{text}");
+}
+
+/// Occupies every core of the server for some seconds.
+fn occupy<'a>(pod: &'a Pod, seconds: u32) -> impl FnOnce() + 'a {
+    move || {
+        let files: String = ('X'..='Z').map(|n| format!("import T.{n}\n")).collect();
+        for n in 'X'..='Z' {
+            let id = std::process::id();
+            pod.write(&format!("T/{n}.lean"), &format!("-- {n}{id}\n#eval (IO.sleep {seconds}000 : IO Unit)\n"));
+        }
+        pod.write("T.lean", &files);
+        assert_eq!(pod.run("lake build T").0, 0);
+    }
+}
+
+#[test]
+fn imports_replaced_while_a_compile_waits() {
+    let server = Server::start(false);
+    let (a, b, busy) = (server.pod("a"), server.pod("b"), server.pod("busy"));
+    let olean = ".lake/build/lib/lean/T/A.olean";
+    a.write("T/A.lean", "def a := 2\n");
+    assert_eq!(a.run(&format!("lake build T.A && lake env cp {olean} other.olean")).0, 0);
+    a.write("T/A.lean", "def a := 1\n");
+    assert_eq!(a.run("lake build T.A").0, 0);
+    a.write("T/B.lean", "import T.A\n#eval s!\"a is {a}\"\n");
+    std::thread::scope(|s| {
+        s.spawn(occupy(&busy, 6));
+        std::thread::sleep(Duration::from_millis(2500));
+        s.spawn(|| a.run("lake build T.B"));
+        std::thread::sleep(Duration::from_millis(1500));
+        // Another command in the same checkout puts something else in the place of the import.
+        assert_eq!(a.run(&format!("lake env cp -f other.olean {olean}")).0, 0);
+    });
+    b.write("T/A.lean", "def a := 1\n");
+    b.write("T/B.lean", "import T.A\n#eval s!\"a is {a}\"\n");
+    let (_, text) = b.run("lake build T.B");
+    assert!(text.contains("a is 1"), "{text}");
+}
+
+#[test]
+fn a_command_cannot_change_shared_results() {
+    let server = Server::start(false);
+    let (a, b) = (server.pod("a"), server.pod("b"));
+    let olean = ".lake/build/lib/lean/T/A.olean";
+    let script = format!("lake build T.A && lake env sh -c 'chmod u+w {olean}; echo broken > {olean}'");
+    assert_eq!(a.run(&script).0, 0);
+    let (code, text) = b.run("lake build T.B");
+    assert_eq!(code, 0, "{text}");
+}
+
+#[test]
+fn a_copied_checkout_is_another_one() {
+    let server = Server::start(false);
+    let a = server.pod("a");
+    assert_eq!(a.run("lake build T.A").0, 0);
+    let copy = server.dir.join("copy");
+    assert!(Command::new("cp").arg("-a").args([&a.dir, &copy]).status().unwrap().success());
+    let b = Pod { server: &server, dir: copy };
+    let text = |n: &str| format!("import T.A\n#eval (IO.sleep 3000 : IO Unit)\n#eval \"{n}\"\n");
+    a.write("T/B.lean", "import T.A\n#eval (IO.sleep 2000 : IO Unit)\n");
+    b.write("T/B.lean", "import T.A\n#eval (IO.sleep 2000 : IO Unit)\n");
+    a.write("T/C.lean", &text("this is a").replace("T.A", "T.B"));
+    b.write("T/C.lean", &text("this is b").replace("T.A", "T.B"));
+    std::thread::scope(|s| {
+        let first = s.spawn(|| a.run("lake build T.C"));
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(b.run("lake build T.C").1.contains("this is b"));
+        assert!(first.join().unwrap().1.contains("this is a"));
+    });
+}
+
+#[test]
+fn two_agents_edit_the_same_file() {
+    let server = Server::start(false);
+    let text = |n: usize| {
+        format!("import T.A\n#eval (IO.sleep 2100 : IO Unit)\n#eval s!\"top {n} {{a}}\"\n#eval s!\"end {n} {{a}}\"\n")
+    };
+    // In two checkouts, and twice in each, while states are saved, used and replaced.
+    let pods = [server.pod("a"), server.pod("b")];
+    for (i, pod) in pods.iter().enumerate() {
+        pod.write("T/A.lean", &format!("def a := {i}\n"));
+        assert_eq!(pod.run("lake build T.A").0, 0);
+    }
+    std::thread::scope(|s| {
+        for (i, pod) in pods.iter().enumerate() {
+            for agent in 0..2 {
+                s.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(700 * agent as u64));
+                    for round in 0..4 {
+                        // Replaced in one step, as editors do.
+                        let n = 100 * agent + round;
+                        pod.write(&format!("next{agent}"), &text(n));
+                        fs::rename(pod.dir.join(format!("next{agent}")), pod.dir.join("T/B.lean")).unwrap();
+                        let (code, out) = pod.run("lake env lean T/B.lean 2>/dev/null");
+                        let lines: Vec<&str> = out.lines().collect();
+                        let same = lines.len() == 2 && lines[0].replace("top", "end") == lines[1];
+                        assert!(code == 0 && same && lines[1].ends_with(&format!(" {i}\"")), "{code} {out}");
+                    }
+                });
+            }
+        }
+    });
+    let last = 555;
+    for (i, pod) in pods.iter().enumerate() {
+        pod.write("T/B.lean", &text(last));
+        let (_, out) = pod.run("lake env lean T/B.lean 2>/dev/null");
+        assert_eq!(out, format!("\"top {last} {i}\"\n\"end {last} {i}\"\n"));
+    }
+    assert!(server.count("states_saved") > 0 && server.count("resumed") > 0, "states were not exercised");
 }
 
 #[test]

@@ -11,6 +11,8 @@ use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -34,7 +36,7 @@ pub fn serve(path: &str) -> Result<()> {
     let (config, token) = Config::load(path)?;
     let config = Arc::new(config);
     let data = &config.data_dir;
-    for sub in ["run", "blobs", "results", "private", "workspaces", "sources", "bases", "toolchains"] {
+    for sub in ["run", "blobs", "objects", "results", "private", "workspaces", "sources", "bases", "toolchains"] {
         fs::create_dir_all(data.join(sub)).with_context(|| data.join(sub).display().to_string())?;
     }
     let _lock = lock(&data.join("lock"))?;
@@ -80,7 +82,6 @@ pub fn serve(path: &str) -> Result<()> {
 }
 
 fn lock(path: &Path) -> Result<fs::File> {
-    use std::os::fd::AsRawFd;
     let file = fs::File::create(path)?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         bail!("another server uses {}", path.parent().unwrap().display());
@@ -227,7 +228,9 @@ impl Server {
                     bail!("the build server cannot use {}", e.path);
                 }
                 match view.place(&e.path) {
-                    Some(crate::sandbox::Place::Open(root, rel)) => crate::safefs::write(&root, &rel, &e.text, false)?,
+                    Some(crate::sandbox::Place::Open(root, rel)) => {
+                        crate::safefs::write(&root, &rel, &e.text, false)?;
+                    }
                     Some(_) => {}
                     None => {
                         let to = scratch.0.join(format!("extra-{i}"));
@@ -273,7 +276,7 @@ impl Server {
         w: &Arc<Workspace>,
     ) -> Result<(Tree, Active)> {
         let mut state = w.lock();
-        let active = w.begin(&mut state)?;
+        let active = w.begin(&mut state, hello.scanned)?;
         if hello.projectless || wire::tree_digest(&state.tree) == hello.tree {
             wire::send(&mut *writer.lock().unwrap(), Kind::TreeKnown, &[])?;
             return Ok((state.tree.clone(), active));
@@ -333,8 +336,10 @@ impl Server {
         network: bool,
     ) -> Result<Option<i32>> {
         let socket = scratch.join("sock");
-        let listener =
-            UnixListener::bind(&socket).with_context(|| format!("{} (is `data_dir` too long?)", socket.display()))?;
+        // Socket paths are limited to 107 bytes, so by way of the open directory.
+        let dir = fs::File::open(scratch)?;
+        let listener = UnixListener::bind(format!("/proc/self/fd/{}/sock", dir.as_raw_fd()))
+            .with_context(|| socket.display().to_string())?;
         {
             let (compiler, cmd) = (self.compiler.clone(), Arc::downgrade(cmd));
             std::thread::spawn(move || {
@@ -482,6 +487,17 @@ impl Server {
         for s in list(data.join("sources")).into_iter().flat_map(list) {
             if old(&s) {
                 deps::remove_tree(&s)?;
+            }
+        }
+        for o in list(data.join("objects")).into_iter().flat_map(list) {
+            // No result has it any more, and since a day nobody took it as an input.
+            let unused = fs::metadata(&o).is_ok_and(|m| {
+                let day = SystemTime::now() - Duration::from_secs(86_400);
+                m.nlink() == 1
+                    && m.ctime() < day.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+            });
+            if unused {
+                let _ = fs::remove_file(o);
             }
         }
         let results = list(data.join("results")).into_iter().flat_map(list).collect();

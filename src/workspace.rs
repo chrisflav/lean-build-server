@@ -10,7 +10,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub struct Workspace {
     pub id: String,
@@ -18,6 +18,12 @@ pub struct Workspace {
     state: Mutex<State>,
     /// Commands under way.
     active: AtomicUsize,
+    /// When the client looked at the files that are here now, by its clock.
+    scanned: Mutex<u64>,
+    /// Held to replace or take a saved state.
+    states: Mutex<()>,
+    /// Shared by runs that load a saved state, exclusive for whoever replaces compiled files.
+    compiled: RwLock<()>,
 }
 
 /// Counts a command for as long as it runs.
@@ -53,11 +59,31 @@ impl Workspace {
         fs::create_dir_all(dir.join("state"))?;
         let state = fs::read(dir.join("state.json")).ok().and_then(|d| serde_json::from_slice(&d).ok());
         let state = state.unwrap_or_default();
-        Ok(Workspace { id, dir, state: Mutex::new(state), active: AtomicUsize::new(0) })
+        Ok(Workspace {
+            id,
+            dir,
+            state: Mutex::new(state),
+            active: AtomicUsize::new(0),
+            scanned: Mutex::default(),
+            states: Mutex::default(),
+            compiled: RwLock::default(),
+        })
     }
 
     pub fn project(&self) -> PathBuf {
         self.dir.join("project")
+    }
+
+    pub fn states(&self) -> MutexGuard<'_, ()> {
+        self.states.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn loading(&self) -> RwLockReadGuard<'_, ()> {
+        self.compiled.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn replacing(&self) -> RwLockWriteGuard<'_, ()> {
+        self.compiled.write().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
@@ -66,11 +92,25 @@ impl Workspace {
 
     /// Starts a command. If a command before it was killed, what that one changed is forgotten here,
     /// as its client never heard of it.
-    pub fn begin(self: &Arc<Self>, state: &mut State) -> Result<Active> {
-        if self.active.fetch_add(1, Ordering::SeqCst) > 0 {
-            return Ok(Active(self.clone()));
-        }
+    ///
+    /// Two commands in one checkout may arrive in another order than they looked at the files. The
+    /// older look then has to be taken again, or it would undo edits under the newer command.
+    pub fn begin(self: &Arc<Self>, state: &mut State, scanned: u64) -> Result<Active> {
+        let others = self.active.fetch_add(1, Ordering::SeqCst);
         let active = Active(self.clone());
+        let mut last = self.scanned.lock().unwrap();
+        if others > 0 && scanned < *last {
+            bail!(wire::CHANGED);
+        }
+        *last = scanned;
+        if others > 0 {
+            return Ok(active);
+        }
+        for left in fs::read_dir(self.dir.join("state"))?.flatten() {
+            if left.file_name().to_string_lossy().starts_with("run-") {
+                remove_tree(&left.path())?;
+            }
+        }
         let root = self.project();
         let mut seen = BTreeSet::new();
         let mut todo = vec![(root.clone(), String::new())];
@@ -141,7 +181,9 @@ impl Workspace {
         for (path, entry) in changed {
             state.tree.remove(path);
             match entry {
-                Entry::File { hash, exec } => safefs::write(&root, path, &blobs.get(hash)?, *exec)?,
+                Entry::File { hash, exec } => {
+                    safefs::write(&root, path, &blobs.get(hash)?, *exec)?;
+                }
                 Entry::Link { target } => safefs::link(&root, path, target)?,
             }
             if !first {
@@ -224,6 +266,7 @@ impl Workspace {
             if state.packages.get(&p.name) == Some(&p.rev) && to.join(".git").is_dir() {
                 continue;
             }
+            let _nobody_loads = self.replacing();
             state.packages.remove(&p.name);
             clear(&to)?;
             copy_tree(source, &to).with_context(|| format!("installing {}", p.name))?;
@@ -234,6 +277,7 @@ impl Workspace {
             let to = into.join(name);
             let empty = to.is_dir() && fs::read_dir(&to)?.next().is_none();
             if !empty || fs::symlink_metadata(&to)?.is_symlink() {
+                let _nobody_loads = self.replacing();
                 clear(&to)?;
                 fs::create_dir(&to)?;
             }
@@ -365,6 +409,19 @@ mod tests {
         ]);
         let w = weights(&files);
         assert_eq!((w["A"], w["C"], w["B"]), (12.0, 11.0, 5.0));
+    }
+
+    #[test]
+    fn an_older_look_at_the_files_does_not_win() {
+        let dir = std::env::temp_dir().join(format!("lbs-test-order-{}", std::process::id()));
+        let w = Arc::new(Workspace::open(dir.clone(), "w".into()).unwrap());
+        let newer = w.begin(&mut w.lock(), 20).unwrap();
+        assert!(w.begin(&mut w.lock(), 10).is_err_and(|e| e.to_string() == wire::CHANGED));
+        assert!(w.begin(&mut w.lock(), 30).is_ok());
+        drop(newer);
+        // Alone, the clock does not matter; it may have been set back.
+        assert!(w.begin(&mut w.lock(), 5).is_ok());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

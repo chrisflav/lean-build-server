@@ -7,7 +7,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const MAX_FRAME: usize = 1 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +135,9 @@ pub struct Hello {
     pub extra: Vec<Extra>,
     #[serde(default)]
     pub tree: String,
+    /// When the client began to look at its files, in nanoseconds by its clock.
+    #[serde(default)]
+    pub scanned: u64,
     /// Dependencies whose sources the client holds: name to revision.
     #[serde(default)]
     pub sources: BTreeMap<String, String>,

@@ -5,7 +5,7 @@
 
 use anyhow::{bail, Result};
 use std::ffi::CString;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -84,34 +84,23 @@ fn rename(dir: &OwnedFd, tmp: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn write(root: &Path, rel: &str, data: &[u8], exec: bool) -> Result<()> {
+pub fn write(root: &Path, rel: &str, data: &[u8], exec: bool) -> Result<Metadata> {
     let (dir, name) = parent(root, rel, true)?;
     let tmp = temporary();
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let mode = if exec { 0o755 } else { 0o644 };
     let fd = check(unsafe { libc::openat(dir.as_raw_fd(), c(&tmp)?.as_ptr(), flags, mode) })?;
-    unsafe { File::from_raw_fd(fd) }.write_all(data)?;
-    rename(&dir, &tmp, name)
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(data)?;
+    let meta = file.metadata()?;
+    rename(&dir, &tmp, name)?;
+    Ok(meta)
 }
 
 pub fn link(root: &Path, rel: &str, target: &str) -> Result<()> {
     let (dir, name) = parent(root, rel, true)?;
     let tmp = temporary();
     check(unsafe { libc::symlinkat(c(target)?.as_ptr(), dir.as_raw_fd(), c(&tmp)?.as_ptr()) })?;
-    rename(&dir, &tmp, name)
-}
-
-/// Puts `source` at `rel` as a hard link, or as a copy where that is impossible.
-pub fn hard_link(root: &Path, rel: &str, source: &Path) -> Result<()> {
-    let (dir, name) = parent(root, rel, true)?;
-    let tmp = temporary();
-    let from = CString::new(source.as_os_str().as_bytes())?;
-    let to = c(&tmp)?;
-    let linked = unsafe { libc::linkat(libc::AT_FDCWD, from.as_ptr(), dir.as_raw_fd(), to.as_ptr(), 0) };
-    if linked < 0 {
-        drop(dir);
-        return write(root, rel, &std::fs::read(source)?, false);
-    }
     rename(&dir, &tmp, name)
 }
 
