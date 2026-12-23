@@ -370,7 +370,7 @@ pub fn header(text: &str) -> Vec<Vec<&str>> {
         }
         let words: Vec<&str> = line.split("--").next().unwrap_or("").split_whitespace().collect();
         let known = |w: &&str| matches!(*w, "public" | "meta" | "private" | "import" | "module" | "prelude");
-        if words.first().is_some_and(|w| !known(&w)) {
+        if words.first().is_some_and(|w| !known(w)) {
             break;
         }
         if !words.is_empty() {
