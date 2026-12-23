@@ -430,7 +430,7 @@ impl Compiler {
                             Err(_) => Err("the build server failed on this file; see its log".into()),
                         };
                         let mut jobs = this.jobs.lock().unwrap();
-                        if jobs.get(&key).map_or(false, |j| Arc::ptr_eq(j, &job2)) {
+                        if jobs.get(&key).is_some_and(|j| Arc::ptr_eq(j, &job2)) {
                             jobs.remove(&key);
                         }
                         drop(jobs);
@@ -653,7 +653,7 @@ impl Compiler {
     fn usable(&self, cmd: &Cmd, slot: &str) -> bool {
         let dir = self.state_dir(cmd, slot);
         let Ok(saved) = fs::read_to_string(dir.join("imports")) else { return false };
-        let fits = self.state_imports(cmd, &dir).map_or(false, |(now, _)| now == saved);
+        let fits = self.state_imports(cmd, &dir).is_some_and(|(now, _)| now == saved);
         if fits {
             deps::touch(&dir.join("imports"));
         } else {
@@ -725,7 +725,7 @@ impl Compiler {
         let began = SystemTime::now();
         // Mounted writable, unlike for a run that loads a state.
         let ran = self.save_run(cmd, plan, &scratch, &part, &permit);
-        permit.record(ran.as_ref().map_or(false, |r| r.code.is_some()));
+        permit.record(ran.as_ref().is_ok_and(|r| r.code.is_some()));
         drop(permit);
         let complete = ran?.code.is_some() && dir.join("state.deps").is_file();
         let imports = self.state_imports(cmd, &dir).filter(|_| complete);

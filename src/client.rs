@@ -106,7 +106,7 @@ fn hello(s: &Settings, status: bool) -> Hello {
 pub fn run(tool: &str, mut args: Vec<String>) -> Result<i32> {
     let s = settings()?;
     let mut toolchain = std::env::var("ELAN_TOOLCHAIN").ok().filter(|t| !t.is_empty());
-    if args.first().map_or(false, |a| a.starts_with('+')) {
+    if args.first().is_some_and(|a| a.starts_with('+')) {
         toolchain = Some(args.remove(0)[1..].to_string());
     }
     let cwd = std::env::current_dir()?;

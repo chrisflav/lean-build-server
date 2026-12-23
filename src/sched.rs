@@ -100,7 +100,7 @@ impl Scheduler {
             while let Some(s) = watcher.upgrade() {
                 s.watch();
                 round += 1;
-                if round % 240 == 0 {
+                if round.is_multiple_of(240) {
                     s.save();
                 }
                 drop(s);

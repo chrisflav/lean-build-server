@@ -67,7 +67,7 @@ pub fn is_revision(rev: &str) -> bool {
 /// The Git dependencies a manifest pins.
 pub fn packages(manifest: &[u8]) -> Result<(Vec<Package>, Vec<serde_json::Value>)> {
     let manifest: Manifest = serde_json::from_slice(manifest).context("lake-manifest.json")?;
-    if manifest.packages_dir.as_deref().map_or(false, |d| d != ".lake/packages") {
+    if manifest.packages_dir.as_deref().is_some_and(|d| d != ".lake/packages") {
         bail!("a `packagesDir` other than .lake/packages is not supported by the build server");
     }
     let mut out = vec![];
@@ -391,7 +391,7 @@ fn digest_tree(root: &Path) -> Result<BTreeMap<String, String>> {
             let e = e?;
             if e.file_type()?.is_dir() {
                 todo.push(e.path());
-            } else if e.file_name().to_str().map_or(false, is_compiled) {
+            } else if e.file_name().to_str().is_some_and(is_compiled) {
                 files.push(e.path());
             }
         }

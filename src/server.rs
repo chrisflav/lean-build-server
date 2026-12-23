@@ -257,7 +257,7 @@ impl Server {
         }
         if hello.want_sources && !hello.projectless {
             for p in &all {
-                if hello.sources.get(&p.name).map_or(true, |r| *r != p.rev && r != "own") {
+                if hello.sources.get(&p.name).is_none_or(|r| *r != p.rev && r != "own") {
                     self.send_sources(writer, p)?;
                 }
             }
@@ -395,7 +395,7 @@ impl Server {
                 match wire::recv(&mut incoming) {
                     Ok((Kind::Stdin, data)) => {
                         // A command that does not read its input is no error.
-                        if input.as_mut().map_or(false, |i| i.write_all(&data).is_err()) {
+                        if input.as_mut().is_some_and(|i| i.write_all(&data).is_err()) {
                             input = None;
                         }
                     }
@@ -457,14 +457,14 @@ impl Server {
         let days = Duration::from_secs(self.config.keep_days * 86_400);
         let old = |p: &Path| {
             let time = fs::symlink_metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::now());
-            time.elapsed().map_or(false, |age| age > days)
+            time.elapsed().is_ok_and(|age| age > days)
         };
         let list = |p: PathBuf| fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
         for w in list(data.join("workspaces")) {
             let name = w.file_name().unwrap().to_string_lossy().into_owned();
             // Held while deleting, so that no client opens it meanwhile.
             let all = self.workspaces.lock().unwrap();
-            if old(&w) && all.get(&name).map_or(true, |w| w.strong_count() == 0) {
+            if old(&w) && all.get(&name).is_none_or(|w| w.strong_count() == 0) {
                 deps::remove_tree(&w)?;
             }
         }

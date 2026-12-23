@@ -110,6 +110,13 @@ impl Bwrap {
         }
         b.add(["--dev", "/dev", "--proc", "/proc", "--clearenv"]);
         b.add(config.system.iter());
+        if network {
+            // Often a link into /run, which is not visible.
+            let names = Path::new("/etc/resolv.conf");
+            if let Some(real) = std::fs::canonicalize(names).ok().filter(|r| r != names) {
+                b.bind(false, &real, &real.to_string_lossy());
+            }
+        }
         b.add(["--dir", "/home/lean", "--setenv", "HOME", "/home/lean", "--setenv", "LANG", "C.UTF-8"]);
         b.add(["--setenv", "PATH", &format!("{TOOLCHAIN}/bin:/usr/local/bin:/usr/bin:/bin")]);
         b
