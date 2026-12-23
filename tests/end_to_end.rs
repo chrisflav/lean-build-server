@@ -758,7 +758,8 @@ fn a_file_that_is_still_written_stays_whole() {
     let (_, text) = pod.run(&format!("{write} & w=$!; {beside}; wait; wc -l < log; lake env wc -l log"));
     assert_eq!(text, "60\n60 log\n");
     // A command whose output nobody reads any more ends as usual, and keeps what it wrote.
-    let script = "lake env sh -c 'echo r > f; seq 2000000 && echo > g; echo s > h' 2>/dev/null | head -1; cat f h; ls g 2>&1";
+    let script =
+        "lake env sh -c 'echo r > f; seq 2000000 && echo > g; echo s > h' 2>/dev/null | head -1; cat f h; ls g 2>&1";
     assert_eq!(pod.run(script), pod.stock(script));
     assert_eq!(pod.run("cat f h").1, "r\ns\n");
 }
