@@ -77,7 +77,7 @@ fn rename(dir: &OwnedFd, tmp: &str, name: &str) -> Result<()> {
     if let Err(e) = go() {
         // Directories in the way go if no file is left in them but links to build files, of which
         // the pod knows nothing.
-        remove_empty(&Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name));
+        remove_empty(dir, name);
         if go().is_err() {
             unsafe { libc::unlinkat(dir.as_raw_fd(), from.as_ptr(), 0) };
             return Err(e.into());
@@ -86,16 +86,21 @@ fn rename(dir: &OwnedFd, tmp: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn remove_empty(dir: &Path) {
-    for item in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = item.path();
+fn remove_empty(parent: &OwnedFd, name: &str) {
+    let Ok(name) = c(name) else { return };
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let Ok(fd) = check(unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) }) else { return };
+    let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    let path = format!("/proc/self/fd/{}", dir.as_raw_fd());
+    for item in std::fs::read_dir(path).into_iter().flatten().flatten() {
+        let Ok(name) = item.file_name().into_string() else { continue };
         if item.file_type().is_ok_and(|t| t.is_dir()) {
-            remove_empty(&path);
-        } else if std::fs::read_link(&path).is_ok_and(|t| Objects::linked(&t).is_some()) {
-            let _ = std::fs::remove_file(&path);
+            remove_empty(&dir, &name);
+        } else if std::fs::read_link(item.path()).is_ok_and(|t| Objects::linked(&t).is_some()) {
+            let _ = c(&name).map(|name| unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) });
         }
     }
-    let _ = std::fs::remove_dir(dir);
+    unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
 }
 
 /// Opens a directory below `root`, replacing links and files in the way. What is done by way of

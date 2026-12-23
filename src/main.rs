@@ -18,6 +18,7 @@ mod shim;
 mod wire;
 mod workspace;
 
+use std::io::Write;
 use std::path::Path;
 
 const USAGE: &str = "usage:
@@ -49,7 +50,7 @@ fn main() {
         }
     };
     let code = result.unwrap_or_else(|e| {
-        eprintln!("lean-build-server: {e:#}");
+        let _ = writeln!(std::io::stderr(), "lean-build-server: {e:#}");
         client::TROUBLE
     });
     std::process::exit(code);

@@ -96,6 +96,9 @@ fn lock(path: &Path) -> Result<fs::File> {
 
 type Writer = Arc<Mutex<Stream>>;
 
+/// How much of a command's input is under way.
+const INPUT_FRAMES: usize = 4;
+
 fn say(writer: &Writer, text: &str) {
     let _ = wire::send(&mut *writer.lock().unwrap(), Kind::Stderr, format!("lean-build-server: {text}\n").as_bytes());
 }
@@ -403,26 +406,33 @@ impl Server {
         // From here on a client may leave its output unread for long, as with `| less`. If it is gone,
         // the thread that reads from it notices, and ends all sending.
         stream.wait_for_reader()?;
-        let (to_input, input) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+        let (to_input, input) = std::sync::mpsc::sync_channel::<Vec<u8>>(INPUT_FRAMES);
         let mut child_input = child.stdin.take().unwrap();
+        let ready = writer.clone();
         std::thread::spawn(move || {
+            let more = || wire::send(&mut *ready.lock().unwrap(), Kind::MoreInput, &[]).is_ok();
+            // Some in advance, for the time an answer takes.
+            for _ in 0..INPUT_FRAMES {
+                more();
+            }
             // A command that does not read its input is no error.
-            while input.recv().is_ok_and(|data| child_input.write_all(&data).is_ok()) {}
+            while input.recv().is_ok_and(|data| child_input.write_all(&data).is_ok()) && more() {}
         });
         let out = [
             (child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), Kind::Stdout),
             (child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>), Kind::Stderr),
         ];
         let lost = Arc::new(AtomicBool::new(false));
-        let closed = Arc::new(AtomicBool::new(false));
+        let closed = [Kind::Stdout, Kind::Stderr].map(|kind| (kind, Arc::new(AtomicBool::new(false))));
         let pumps: Vec<_> = out
             .into_iter()
             .map(|(from, kind)| {
                 let (mut from, writer, lost, closed) = (from.unwrap(), writer.clone(), lost.clone(), closed.clone());
+                let closed = closed.into_iter().find(|c| c.0 == kind).unwrap().1;
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 65536];
                     while let Ok(n) = from.read(&mut buf) {
-                        if n == 0 || (kind == Kind::Stdout && closed.load(Ordering::SeqCst)) {
+                        if n == 0 || closed.load(Ordering::SeqCst) {
                             return;
                         }
                         if wire::send(&mut *writer.lock().unwrap(), kind, &buf[..n]).is_err() {
@@ -434,18 +444,15 @@ impl Server {
             })
             .collect();
         let mut incoming = stream.try_clone()?;
-        let (gone, unread) = (lost.clone(), closed);
+        let gone = lost.clone();
         std::thread::spawn(move || {
             let mut to_input = Some(to_input);
-            'client: loop {
+            loop {
                 match wire::recv(&mut incoming) {
-                    Ok((Kind::Stdin, mut data)) => {
-                        while let Some(Err(TrySendError::Full(back))) = to_input.as_ref().map(|i| i.try_send(data)) {
-                            if incoming.hung_up() {
-                                break 'client;
-                            }
-                            data = back;
-                            std::thread::sleep(Duration::from_millis(20));
+                    Ok((Kind::Stdin, data)) => {
+                        // Full only if the client sends more than it was asked for.
+                        if matches!(to_input.as_ref().map(|i| i.try_send(data)), Some(Err(TrySendError::Full(_)))) {
+                            break;
                         }
                     }
                     Ok((Kind::StdinEof, _)) => to_input = None,
@@ -454,7 +461,9 @@ impl Server {
                         let _ = confirm.send(time);
                     }
                     // Closing it lets the command end by itself, and keep the files it wrote.
-                    Ok((Kind::OutputClosed, _)) => unread.store(true, Ordering::SeqCst),
+                    Ok((Kind::OutputClosed, which)) => {
+                        closed[usize::from(which == [2])].1.store(true, Ordering::SeqCst)
+                    }
                     Ok(_) => {}
                     Err(_) => break,
                 }

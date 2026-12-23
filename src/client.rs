@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -65,7 +66,7 @@ fn connect(s: &Settings) -> Result<Stream> {
             }
             Err(e) if Instant::now() < until => {
                 if !told {
-                    eprintln!("lean-build-server: waiting for the server at {address} ({e})");
+                    let _ = writeln!(std::io::stderr(), "lean-build-server: waiting for the server at {address} ({e})");
                     told = true;
                 }
                 std::thread::sleep(Duration::from_millis(500));
@@ -182,7 +183,10 @@ fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree) -> Result<Option<i
     let mut announced = Announced::Nothing;
     let mut contents = vec![];
     let mut incomplete = false;
-    let mut unread = false;
+    let mut unread = [false; 2];
+    let mut notes = Notes(vec![]);
+    let (more, wanted) = std::sync::mpsc::channel();
+    let mut wanted = Some(wanted);
     loop {
         let (kind, data) = wire::recv(&mut stream).context(lost)?;
         match kind {
@@ -197,13 +201,26 @@ fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree) -> Result<Option<i
             Kind::NeedBlobs => send_blobs(&writer, root, tree, wire::from_json(&data)?)?,
             Kind::Stdout => {
                 let mut out = std::io::stdout().lock();
-                if !unread && out.write_all(&data).and_then(|_| out.flush()).is_err() {
-                    unread = true;
-                    wire::send(&mut *writer.lock().unwrap(), Kind::OutputClosed, &[])?;
+                if !unread[0] {
+                    if let Err(e) = out.write_all(&data).and_then(|_| out.flush()) {
+                        unread[0] = true;
+                        if e.kind() != ErrorKind::BrokenPipe {
+                            notes.0.push(format!("could not write the output: {e}"));
+                            incomplete = true;
+                        }
+                        wire::send(&mut *writer.lock().unwrap(), Kind::OutputClosed, &[1])?;
+                    }
                 }
             }
             Kind::Stderr => {
-                let _ = std::io::stderr().write_all(&data);
+                if !unread[1] && std::io::stderr().write_all(&data).is_err() {
+                    unread[1] = true;
+                    wire::send(&mut *writer.lock().unwrap(), Kind::OutputClosed, &[2])?;
+                }
+            }
+            Kind::MoreInput => {
+                let _ = more.send(());
+                continue;
             }
             Kind::File => announced = Announced::Change(wire::from_json(&data)?),
             Kind::Source => announced = Announced::Source(wire::from_json(&data)?),
@@ -222,13 +239,15 @@ fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree) -> Result<Option<i
         }
         // Not earlier: if files changed while they were sent, the input is needed for another attempt.
         if kind == Kind::TreeKnown {
-            pump_stdin(writer.clone(), reads_input(&h.argv));
+            if let Some(wanted) = wanted.take() {
+                pump_stdin(writer.clone(), reads_input(&h.argv).then_some(wanted));
+            }
         }
         match &announced {
             Announced::Change(change) if contents.len() as u64 >= change.size => {
                 // One file that cannot be written should not cost the others.
-                if let Err(e) = apply(root, change, &contents) {
-                    eprintln!("lean-build-server: could not write {}: {e:#}", change.path);
+                if let Err(e) = apply(root, change, &contents, &mut notes) {
+                    notes.0.push(format!("could not write {}: {e:#}", change.path));
                     incomplete = true;
                 }
             }
@@ -494,19 +513,30 @@ fn reads_input(argv: &[String]) -> bool {
     }
 }
 
-fn pump_stdin(writer: Arc<Mutex<Stream>>, wanted: bool) {
+/// Messages for the end. While files arrive, other commands wait, so nothing is printed then: it
+/// may take until somebody reads it.
+struct Notes(Vec<String>);
+
+impl Drop for Notes {
+    fn drop(&mut self) {
+        for note in &self.0 {
+            let _ = writeln!(std::io::stderr(), "lean-build-server: {note}");
+        }
+    }
+}
+
+/// Sends the input as the server asks for it. Without `wanted` there is none.
+fn pump_stdin(writer: Arc<Mutex<Stream>>, wanted: Option<Receiver<()>>) {
     std::thread::spawn(move || {
-        if !wanted {
+        let Some(wanted) = wanted else {
             let _ = wire::send(&mut *writer.lock().unwrap(), Kind::StdinEof, &[]);
             return;
-        }
+        };
         let mut buf = [0u8; 65536];
-        loop {
-            let n = match std::io::stdin().read(&mut buf) {
-                Ok(n) => n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => 0,
-            };
+        while wanted.recv().is_ok() {
+            let n = std::iter::repeat_with(|| std::io::stdin().read(&mut buf))
+                .find(|r| !r.as_ref().is_err_and(|e| e.kind() == ErrorKind::Interrupted))
+                .map_or(0, |r| r.unwrap_or(0));
             let kind = if n == 0 { Kind::StdinEof } else { Kind::Stdin };
             if wire::send(&mut *writer.lock().unwrap(), kind, &buf[..n]).is_err() || n == 0 {
                 return;
@@ -516,7 +546,7 @@ fn pump_stdin(writer: Arc<Mutex<Stream>>, wanted: bool) {
 }
 
 /// Applies a change the command made, unless the file was edited here in the meantime.
-fn apply(root: &Path, change: &Change, data: &[u8]) -> Result<()> {
+fn apply(root: &Path, change: &Change, data: &[u8], notes: &mut Notes) -> Result<()> {
     let parts = wire::relative_parts(&change.path)?;
     let path = root.join(&change.path);
     // Something put here instead of a directory is the user's as well, and links are not followed.
@@ -532,7 +562,7 @@ fn apply(root: &Path, change: &Change, data: &[u8]) -> Result<()> {
         return Ok(());
     }
     if (now != change.before && !change.sent.contains(&now)) || (blocked && change.after.is_some()) {
-        eprintln!("lean-build-server: {} was changed here and by the command; kept the version here", change.path);
+        notes.0.push(format!("{} was changed here and by the command; kept the version here", change.path));
         return Ok(());
     }
     match &change.after {

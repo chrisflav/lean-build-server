@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Mutex;
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 const MAX_FRAME: usize = 1 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,8 +38,11 @@ pub enum Kind {
     /// The server asks whether everything before this arrived, and the client answers with the same
     /// and the time by its clock.
     Confirm,
-    /// Nobody reads the output any more, as in `lake build | head`.
+    /// Nobody reads the output any more, as in `lake build | head`: 1 for stdout, 2 for stderr.
     OutputClosed,
+    /// The server has room for another `Stdin`. None is sent without, or the input of a command
+    /// that does not read it would block everything else.
+    MoreInput,
     /// The first frame of a connection, which is short: version and token.
     Greeting,
 }
@@ -47,7 +50,7 @@ pub enum Kind {
 impl Kind {
     fn from(byte: u8) -> Result<Kind> {
         use Kind::*;
-        const ALL: [Kind; 21] = [
+        const ALL: [Kind; 22] = [
             Hello,
             Manifest,
             Blob,
@@ -68,6 +71,7 @@ impl Kind {
             Data,
             Confirm,
             OutputClosed,
+            MoreInput,
             Greeting,
         ];
         ALL.get((byte as usize).wrapping_sub(1)).copied().with_context(|| format!("unknown frame kind {byte}"))

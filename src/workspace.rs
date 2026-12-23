@@ -208,6 +208,8 @@ impl Workspace {
                 state.note(path, (None, None));
                 continue;
             }
+            // Whatever was sent is outdated by what the user did since.
+            state.sent.remove(&path);
             safefs::remove(&root, &path)?;
             // Without the directories that became empty by this.
             let above = path.match_indices('/').map(|(i, _)| &path[..i]).collect::<Vec<_>>();
@@ -225,6 +227,7 @@ impl Workspace {
                 state.note(path.clone(), version);
                 continue;
             }
+            state.sent.remove(path);
             state.tree.remove(path);
             let meta = match entry {
                 Entry::File { hash, exec } => {
@@ -355,8 +358,14 @@ impl Workspace {
         let mut state = self.lock();
         let mut last = self.scanned.lock().unwrap();
         *last = time.max(*last);
+        // The user may have changed some again, and a later command brought that. A path can occur
+        // twice, as a directory that went and a file that came.
+        let current = found.iter().filter_map(|f| Some(state.sent.remove_entry(&f.change.path)?.0));
+        let current: BTreeSet<String> = current.collect();
         for Found { change, stamp, .. } in found {
-            state.sent.remove(&change.path);
+            if !current.contains(&change.path) {
+                continue;
+            }
             state.note(change.path, (change.after, stamp));
         }
         self.save(&state)

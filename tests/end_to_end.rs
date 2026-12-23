@@ -752,6 +752,18 @@ fn a_file_that_is_still_written_stays_whole() {
     let (_, text) =
         pod.run(&format!("{write} & w=$!; sleep 5; {kill}; wait $w; rm z; cat written; lake env cat written"));
     assert!(text.contains("cannot access 'z'") && text.starts_with("first\nfirst\nsecond\nfirst\nsecond\n"), "{text}");
+    // The same, but then the user changes the files and goes back to what was sent. The command must
+    // see that, and at the end nothing may come back.
+    assert_eq!(pod.run("echo v0 > setting; echo > extra-file; lake env true").0, 0);
+    let write = "lake env sh -c 'echo v1 > setting; rm extra-file; head -c 400000000 /dev/zero > z; sleep 16'";
+    let kill = "lake env true & c=$!; until grep -q v1 setting; do sleep 0.02; done; kill -9 $c";
+    let show = "timeout 1.5 lake env sh -c 'cat setting; ls extra-file 2>/dev/null; sleep 9'";
+    let edits = format!("echo v3 > setting; echo new > extra-file; {show}; echo v1 > setting; rm extra-file; {show}");
+    let (_, text) = pod.run(&format!(
+        "{write} & w=$!; sleep 5; {{ {kill}; }} 2>/dev/null; {edits}; wait $w; cat setting; ls extra-file 2>/dev/null; rm -f z"
+    ));
+    let lines: Vec<_> = text.lines().filter(|l| !l.contains("Killed")).collect();
+    assert_eq!(lines, ["v3", "extra-file", "v1", "v1"], "{text}");
     // Short commands beside one that writes.
     let write = "lake env bash -c 'for k in $(seq 60); do echo $k >> log; sleep 0.2; done'";
     let beside = "for s in 1 2 3; do (while kill -0 $w 2>/dev/null; do lake env true; done) & done";
@@ -762,6 +774,20 @@ fn a_file_that_is_still_written_stays_whole() {
         "lake env sh -c 'echo r > f; seq 2000000 && echo > g; echo s > h' 2>/dev/null | head -1; cat f h; ls g 2>&1";
     assert_eq!(pod.run(script), pod.stock(script));
     assert_eq!(pod.run("cat f h").1, "r\ns\n");
+    // Also with a large input that it does not read, and if only stderr is written to.
+    let script = "head -c 20000000 /dev/zero > in; timeout 20 lake env sh -c 'echo r > f2; seq 2000000' < in 2>/dev/null | head -1";
+    assert_eq!(
+        pod.run(&format!("{script}; echo ${{PIPESTATUS[0]}}; cat f2; rm in")).1.replace("141", "1"),
+        "1\n1\nr\n"
+    );
+    let (_, text) = pod.run("timeout 20 lake env sh -c 'yes >&2' 2>&1 | head -1; echo ${PIPESTATUS[0]}");
+    assert!(text.starts_with("y\n") && !text.contains("124"), "{text}");
+    // A message that nobody reads does not keep the other files from arriving.
+    let write = "lake env sh -c 'sleep 2; seq 3000; seq 3000 >&2; sleep 1; echo b > k; echo b > other'";
+    pod.run(&format!("echo a > k; ({write} 2>&1 | head -1) & sleep 1.5; echo mine > k; wait"));
+    assert_eq!(pod.run("cat k other").1, "mine\nb\n");
+    // Output that could not be written is an error.
+    assert_ne!(pod.run("lake env echo hi > /dev/full").0, 0);
 }
 
 #[test]
