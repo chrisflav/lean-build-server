@@ -359,7 +359,7 @@ impl Server {
         cmd: &Arc<Cmd>,
         scratch: &Path,
         network: bool,
-        confirm: Sender<()>,
+        confirm: Sender<u64>,
     ) -> Result<Option<i32>> {
         let socket = scratch.join("sock");
         // Socket paths are limited to 107 bytes, so by way of the open directory.
@@ -414,14 +414,15 @@ impl Server {
             (child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>), Kind::Stderr),
         ];
         let lost = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
         let pumps: Vec<_> = out
             .into_iter()
             .map(|(from, kind)| {
-                let (mut from, writer, lost) = (from.unwrap(), writer.clone(), lost.clone());
+                let (mut from, writer, lost, closed) = (from.unwrap(), writer.clone(), lost.clone(), closed.clone());
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 65536];
                     while let Ok(n) = from.read(&mut buf) {
-                        if n == 0 {
+                        if n == 0 || (kind == Kind::Stdout && closed.load(Ordering::SeqCst)) {
                             return;
                         }
                         if wire::send(&mut *writer.lock().unwrap(), kind, &buf[..n]).is_err() {
@@ -433,7 +434,7 @@ impl Server {
             })
             .collect();
         let mut incoming = stream.try_clone()?;
-        let gone = lost.clone();
+        let (gone, unread) = (lost.clone(), closed);
         std::thread::spawn(move || {
             let mut to_input = Some(to_input);
             'client: loop {
@@ -448,7 +449,12 @@ impl Server {
                         }
                     }
                     Ok((Kind::StdinEof, _)) => to_input = None,
-                    Ok((Kind::Confirm, _)) => drop(confirm.send(())),
+                    Ok((Kind::Confirm, time)) => {
+                        let time = time.try_into().map_or(0, u64::from_be_bytes);
+                        let _ = confirm.send(time);
+                    }
+                    // Closing it lets the command end by itself, and keep the files it wrote.
+                    Ok((Kind::OutputClosed, _)) => unread.store(true, Ordering::SeqCst),
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -544,7 +550,7 @@ impl Server {
 
 /// Sends the files that changed in the project, and notes them once the client has them. Until
 /// then another command's client may be told of them.
-fn report(writer: &Writer, confirmed: &Receiver<()>, workspace: &Workspace, projectless: bool) -> Result<()> {
+fn report(writer: &Writer, confirmed: &Receiver<u64>, workspace: &Workspace, projectless: bool) -> Result<()> {
     if workspace.unchanged(projectless, None)? {
         return Ok(());
     }
@@ -559,8 +565,8 @@ fn report(writer: &Writer, confirmed: &Receiver<()>, workspace: &Workspace, proj
     for f in &found {
         wire::send_with_data(writer, Kind::File, &f.change, &f.data)?;
     }
-    confirm()?;
-    workspace.delivered(found)
+    let time = confirm()?;
+    workspace.delivered(found, time)
 }
 
 /// Ends the thread that serves a command's compiles, however the command ended.

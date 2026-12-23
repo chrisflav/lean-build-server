@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -48,12 +49,50 @@ pub struct State {
     synced: bool,
     /// Dependencies checked out here, by name.
     packages: BTreeMap<String, String>,
+    /// Versions of files that were sent and not confirmed. The checkout may have any of them.
+    #[serde(skip)]
+    sent: BTreeMap<String, Vec<Version>>,
 }
+
+/// What a path was, if anything, and the stamp of the file.
+type Version = (Option<Entry>, Option<Stamp>);
 
 type Stamp = (u64, i64, i64, u64);
 
 fn stamp(m: &fs::Metadata) -> Stamp {
     (m.len(), m.mtime(), m.mtime_nsec(), m.ino())
+}
+
+impl State {
+    fn note(&mut self, path: String, (entry, stamp): Version) {
+        match stamp {
+            Some(s) => self.stamps.insert(path.clone(), s),
+            None => self.stamps.remove(&path),
+        };
+        match entry {
+            Some(entry) => self.tree.insert(path, entry),
+            None => self.tree.remove(&path),
+        };
+    }
+
+    fn version_sent(&self, path: &str, entry: Option<&Entry>) -> Option<Version> {
+        self.sent.get(path)?.iter().rev().find(|v| v.0.as_ref() == entry).cloned()
+    }
+
+    /// A change that is about to be sent.
+    fn found(
+        &mut self,
+        path: String,
+        before: Option<Entry>,
+        after: Option<Entry>,
+        data: Vec<u8>,
+        stamp: Option<Stamp>,
+    ) -> Found {
+        let versions = self.sent.entry(path.clone()).or_default();
+        let sent = versions.iter().map(|v| v.0.clone()).collect();
+        versions.push((after.clone(), stamp));
+        Found { change: Change { path, before, sent, after, size: data.len() as u64 }, data, stamp }
+    }
 }
 
 impl Workspace {
@@ -103,7 +142,8 @@ impl Workspace {
     /// as its client never heard of it.
     ///
     /// Two commands in one checkout may arrive in another order than they looked at the files. The
-    /// older look then has to be taken again, or it would undo edits under the newer command.
+    /// older look then has to be taken again, or it would undo edits under the newer command. The same
+    /// goes for a look from before files were delivered.
     pub fn begin(self: &Arc<Self>, state: &mut State, scanned: u64) -> Result<Active> {
         let others = self.active.fetch_add(1, Ordering::SeqCst);
         let active = Active(self.clone());
@@ -117,6 +157,7 @@ impl Workspace {
         }
         // A command may have put links here, which must not lead the server elsewhere.
         safefs::directory(&self.project(), ".lake/packages")?;
+        state.sent.clear();
         let mut seen = BTreeSet::new();
         prune(state, &self.project(), "", &mut seen)?;
         state.tree.retain(|p, _| seen.contains(p));
@@ -162,11 +203,16 @@ impl Workspace {
         // Until everything is written, the state on disk is that of no tree.
         let first = !std::mem::replace(&mut state.synced, true);
         for path in gone {
+            // Gone because the client was told so. By now there may be a new file.
+            if state.version_sent(&path, None).is_some() {
+                state.note(path, (None, None));
+                continue;
+            }
             safefs::remove(&root, &path)?;
             // Without the directories that became empty by this.
             let above = path.match_indices('/').map(|(i, _)| &path[..i]).collect::<Vec<_>>();
             for dir in above.into_iter().rev().filter(|d| !tree.contains_key(*d)) {
-                if fs::remove_dir(root.join(dir)).is_err() {
+                if !safefs::remove_directory(&root, dir) {
                     break;
                 }
             }
@@ -174,15 +220,22 @@ impl Workspace {
             state.stamps.remove(&path);
         }
         for (path, entry) in changed {
+            // The client has it from here. Its writer may have gone on since.
+            if let Some(version) = state.version_sent(path, Some(entry)) {
+                state.note(path.clone(), version);
+                continue;
+            }
             state.tree.remove(path);
-            match entry {
+            let meta = match entry {
                 Entry::File { hash, exec } => {
                     let data = blobs.get(hash)?;
-                    let mode = fs::symlink_metadata(root.join(path)).map_or(0, |m| m.permissions().mode());
-                    let same = (mode & 0o100 != 0) == *exec && safefs::read(&root, path).is_ok_and(|d| d == data);
-                    // A command may have it open and go on writing.
-                    if !same {
-                        safefs::write(&root, path, &data, *exec)?;
+                    // Taken first, so that what is written after the comparison is noticed.
+                    let old = fs::symlink_metadata(root.join(path));
+                    let old = old.ok().filter(|m| (m.permissions().mode() & 0o100 != 0) == *exec);
+                    match old.filter(|_| safefs::read(&root, path).is_ok_and(|d| d == data)) {
+                        // A command may have it open and go on writing.
+                        Some(meta) => meta,
+                        None => safefs::write(&root, path, &data, *exec)?,
                     }
                 }
                 Entry::Dir => {
@@ -190,12 +243,14 @@ impl Workspace {
                     state.tree.insert(path.clone(), Entry::Dir);
                     continue;
                 }
-                Entry::Link { target } => safefs::link(&root, path, target)?,
-            }
+                Entry::Link { target } => {
+                    safefs::link(&root, path, target)?;
+                    fs::symlink_metadata(root.join(path))?
+                }
+            };
             if !first {
                 state.touched.insert(path.clone());
             }
-            let meta = fs::symlink_metadata(root.join(path))?;
             state.stamps.insert(path.clone(), stamp(&meta));
             state.tree.insert(path.clone(), entry.clone());
         }
@@ -211,7 +266,7 @@ impl Workspace {
         while let Some((dir, prefix)) = todo.pop() {
             let items = match safefs::entries(&dir) {
                 // Commands may still be running.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
                 items => items?,
             };
             if let (true, Some(rel)) = (items.is_empty(), prefix.strip_suffix('/')) {
@@ -275,19 +330,17 @@ impl Workspace {
                 state.stamps.extend(stamp.map(|s| (path, s)));
                 continue;
             }
-            let change = Change { path, before, after: Some(after), size: data.len() as u64 };
-            out.push(Found { change, data, stamp });
+            out.push(state.found(path, before, Some(after), data, stamp));
         }
         let mut dirs = BTreeSet::new();
         for path in gone {
             let above = path.match_indices('/').map(|(i, _)| path[..i].to_string());
-            dirs.extend(above.filter(|d| fs::symlink_metadata(root.join(d)).is_err()));
+            dirs.extend(above.filter(|d| !safefs::is_directory(&root, d)));
             let before = state.tree.get(&path).cloned();
-            out.push(Found { change: Change { path, before, after: None, size: 0 }, data: vec![], stamp: None });
+            out.push(state.found(path, before, None, vec![], None));
         }
         for path in dirs {
-            let change = Change { path, before: Some(Entry::Dir), after: None, size: 0 };
-            out.push(Found { change, data: vec![], stamp: None });
+            out.push(state.found(path, Some(Entry::Dir), None, vec![], None));
         }
         // Deletions first, as a directory may have taken the place of a file, and from the inside out.
         out.sort_by_key(|f| {
@@ -297,18 +350,14 @@ impl Workspace {
         Ok(out)
     }
 
-    /// Notes changes that a client has now.
-    pub fn delivered(&self, found: Vec<Found>) -> Result<()> {
+    /// Notes changes that a client has, and since when by its clock.
+    pub fn delivered(&self, found: Vec<Found>, time: u64) -> Result<()> {
         let mut state = self.lock();
+        let mut last = self.scanned.lock().unwrap();
+        *last = time.max(*last);
         for Found { change, stamp, .. } in found {
-            match stamp {
-                Some(s) => state.stamps.insert(change.path.clone(), s),
-                None => state.stamps.remove(&change.path),
-            };
-            match change.after {
-                Some(entry) => state.tree.insert(change.path, entry),
-                None => state.tree.remove(&change.path),
-            };
+            state.sent.remove(&change.path);
+            state.note(change.path, (change.after, stamp));
         }
         self.save(&state)
     }
@@ -547,6 +596,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lbs-test-{}", std::process::id()));
         let w = Workspace::open(dir.clone(), "w".into()).unwrap();
         std::os::unix::fs::symlink("/etc", w.project().join("out")).unwrap();
+        // Nor when a directory became empty.
+        let victim = dir.join("victim/b");
+        fs::create_dir_all(&victim).unwrap();
+        std::os::unix::fs::symlink(dir.join("victim"), w.project().join("a")).unwrap();
+        assert!(!safefs::remove_directory(&w.project(), "a/b") && victim.is_dir());
+        assert!(!safefs::is_directory(&w.project(), "a/b"));
+        fs::remove_file(w.project().join("a")).unwrap();
         // Nor does a build directory that is a link.
         let precious = dir.join("precious/packages/p");
         fs::create_dir_all(&precious).unwrap();

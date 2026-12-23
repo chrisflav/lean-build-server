@@ -694,6 +694,14 @@ fn files_change_places() {
         pod.run("rm big; mkdir -p d/e; echo > d/e/x; lake env true; rm -r d; echo f > d; lake env cat d").1,
         "f\n"
     );
+    // Full directories become files or links.
+    assert_eq!(pod.run("rm -f d; mkdir -p d/e g m/n; echo > d/e/x; echo > g/x; lake env true").0, 0);
+    let (code, text) = pod.run("lake env sh -c 'rm -r d g m; echo f > d; ln -s h g; echo f > m'; lake env cat d m");
+    assert_eq!((code, text.as_str(), read("d"), read("m")), (0, "f\nf\n", "f\n".into(), "f\n".into()));
+    assert_eq!(fs::read_link(pod.dir.join("g")).unwrap(), Path::new("h"));
+    // Copies of build files, which the pod does not see, are not in the way.
+    let copy = "lake build T.A; lake env cp -r .lake/build/lib/lean/T copy; rm -rf copy; echo mine > copy";
+    assert!(pod.run(&format!("{copy}; lake env cat copy")).1.ends_with("mine\n"));
     // A link in the pod is not followed out of the project.
     let script = "mkdir /tmp/outside; ln -s /tmp/outside data; lake env sh -c 'rm data; mkdir data; echo x > data/x'; ls /tmp/outside";
     assert_eq!(pod.run(script), (0, String::new()));
@@ -727,6 +735,32 @@ fn files_of_a_command_reach_the_checkout_whoever_is_told() {
                   timeout 5 lake env sh -c 'echo 2 > q'; echo $?; wait; cat p q lines";
     let (_, text) = pod.run(script);
     assert_eq!(text, "0\n1\n2\n200000\n");
+}
+
+#[test]
+fn a_file_that_is_still_written_stays_whole() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    // Looking at this many files takes long enough for others to be faster.
+    let many = "for i in $(seq 60); do mkdir -p data/$i; for j in $(seq 100); do echo $j > data/$i/$j; done; done";
+    assert_eq!(pod.run(&format!("{many}; lake env true")).0, 0);
+    // The checkout has a version whose arrival was never confirmed.
+    // The longer name is sent first, and its client is killed while it receives the other one.
+    let write =
+        "lake env sh -c 'echo first > written; head -c 400000000 /dev/zero > z; sleep 12; echo second >> written'";
+    let kill = "lake env true & c=$!; until [ -e written ]; do sleep 0.02; done; kill -9 $c; cat written; ls z";
+    let (_, text) =
+        pod.run(&format!("{write} & w=$!; sleep 5; {kill}; wait $w; rm z; cat written; lake env cat written"));
+    assert!(text.contains("cannot access 'z'") && text.starts_with("first\nfirst\nsecond\nfirst\nsecond\n"), "{text}");
+    // Short commands beside one that writes.
+    let write = "lake env bash -c 'for k in $(seq 60); do echo $k >> log; sleep 0.2; done'";
+    let beside = "for s in 1 2 3; do (while kill -0 $w 2>/dev/null; do lake env true; done) & done";
+    let (_, text) = pod.run(&format!("{write} & w=$!; {beside}; wait; wc -l < log; lake env wc -l log"));
+    assert_eq!(text, "60\n60 log\n");
+    // A command whose output nobody reads any more ends as usual, and keeps what it wrote.
+    let script = "lake env sh -c 'echo r > f; seq 2000000 && echo > g; echo s > h' 2>/dev/null | head -1; cat f h; ls g 2>&1";
+    assert_eq!(pod.run(script), pod.stock(script));
+    assert_eq!(pod.run("cat f h").1, "r\ns\n");
 }
 
 #[test]

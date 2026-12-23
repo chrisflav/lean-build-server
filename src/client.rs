@@ -182,6 +182,7 @@ fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree) -> Result<Option<i
     let mut announced = Announced::Nothing;
     let mut contents = vec![];
     let mut incomplete = false;
+    let mut unread = false;
     loop {
         let (kind, data) = wire::recv(&mut stream).context(lost)?;
         match kind {
@@ -196,9 +197,9 @@ fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree) -> Result<Option<i
             Kind::NeedBlobs => send_blobs(&writer, root, tree, wire::from_json(&data)?)?,
             Kind::Stdout => {
                 let mut out = std::io::stdout().lock();
-                if out.write_all(&data).and_then(|_| out.flush()).is_err() {
-                    // The reader went away, as in `lake build | head`.
-                    return Ok(Some(141));
+                if !unread && out.write_all(&data).and_then(|_| out.flush()).is_err() {
+                    unread = true;
+                    wire::send(&mut *writer.lock().unwrap(), Kind::OutputClosed, &[])?;
                 }
             }
             Kind::Stderr => {
@@ -209,7 +210,8 @@ fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree) -> Result<Option<i
             Kind::Data => contents.extend(wire::unpack(&data)?),
             // Everything before this is applied.
             Kind::Confirm => {
-                wire::send(&mut *writer.lock().unwrap(), Kind::Confirm, &[])?;
+                let now = nanos(SystemTime::now()) as u64;
+                wire::send(&mut *writer.lock().unwrap(), Kind::Confirm, &now.to_be_bytes())?;
                 continue;
             }
             Kind::Exit => {
@@ -529,7 +531,7 @@ fn apply(root: &Path, change: &Change, data: &[u8]) -> Result<()> {
     if !blocked && now == change.after || kept || (dir && change.after == Some(Entry::Dir)) {
         return Ok(());
     }
-    if now != change.before || (blocked && change.after.is_some()) {
+    if (now != change.before && !change.sent.contains(&now)) || (blocked && change.after.is_some()) {
         eprintln!("lean-build-server: {} was changed here and by the command; kept the version here", change.path);
         return Ok(());
     }

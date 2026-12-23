@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Mutex;
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 const MAX_FRAME: usize = 1 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,8 +35,11 @@ pub enum Kind {
     Exec,
     /// A part of the contents that the last `File` or `Source` announced.
     Data,
-    /// The server asks whether everything before this arrived, and the client answers with the same.
+    /// The server asks whether everything before this arrived, and the client answers with the same
+    /// and the time by its clock.
     Confirm,
+    /// Nobody reads the output any more, as in `lake build | head`.
+    OutputClosed,
     /// The first frame of a connection, which is short: version and token.
     Greeting,
 }
@@ -44,7 +47,7 @@ pub enum Kind {
 impl Kind {
     fn from(byte: u8) -> Result<Kind> {
         use Kind::*;
-        const ALL: [Kind; 20] = [
+        const ALL: [Kind; 21] = [
             Hello,
             Manifest,
             Blob,
@@ -64,6 +67,7 @@ impl Kind {
             Exec,
             Data,
             Confirm,
+            OutputClosed,
             Greeting,
         ];
         ALL.get((byte as usize).wrapping_sub(1)).copied().with_context(|| format!("unknown frame kind {byte}"))
@@ -219,6 +223,8 @@ pub struct Change {
     pub path: String,
     /// What the client had; `None` if the file is new.
     pub before: Option<Entry>,
+    /// What it may have instead: versions sent before, of which it is not known whether they arrived.
+    pub sent: Vec<Option<Entry>>,
     /// `None` if the command deleted the file.
     pub after: Option<Entry>,
     /// How many bytes of `Data` follow.
