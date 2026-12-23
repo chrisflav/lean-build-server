@@ -1,0 +1,338 @@
+//! The server's copy of one checkout.
+
+use crate::deps::{copy_tree, remove_tree, Package};
+use crate::safefs;
+use crate::wire::{self, Change, Entry, Tree};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+pub struct Workspace {
+    pub id: String,
+    pub dir: PathBuf,
+    state: Mutex<State>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct State {
+    /// What the client has, as far as known, and what is therefore on disk.
+    pub tree: Tree,
+    stamps: BTreeMap<String, Stamp>,
+    /// Files changed since the first command: the ones being worked on.
+    pub touched: BTreeSet<String>,
+    synced: bool,
+    /// Dependencies checked out here, by name.
+    packages: BTreeMap<String, String>,
+}
+
+type Stamp = (u64, i64, i64, u64);
+
+fn stamp(m: &fs::Metadata) -> Stamp {
+    (m.len(), m.mtime(), m.mtime_nsec(), m.ino())
+}
+
+impl Workspace {
+    pub fn open(dir: PathBuf, id: String) -> Result<Workspace> {
+        fs::create_dir_all(dir.join("project/.lake/packages"))?;
+        fs::create_dir_all(dir.join("state"))?;
+        let state = fs::read(dir.join("state.json")).ok().and_then(|d| serde_json::from_slice(&d).ok());
+        let state = state.unwrap_or_default();
+        Ok(Workspace { id, dir, state: Mutex::new(state) })
+    }
+
+    pub fn project(&self) -> PathBuf {
+        self.dir.join("project")
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn save(&self, state: &State) -> Result<()> {
+        let tmp = self.dir.join("state.tmp");
+        fs::write(&tmp, serde_json::to_vec(state)?)?;
+        Ok(fs::rename(tmp, self.dir.join("state.json"))?)
+    }
+
+    /// Makes the copy match `tree`. `fetch` is asked for the contents not known yet and puts them
+    /// among the blobs.
+    pub fn sync(
+        &self,
+        state: &mut State,
+        tree: Tree,
+        blobs: &Blobs,
+        fetch: &mut dyn FnMut(Vec<String>) -> Result<()>,
+    ) -> Result<()> {
+        for (path, entry) in &tree {
+            let parts = wire::relative_parts(path)?;
+            if parts.iter().any(|p| matches!(*p, ".lake" | ".git")) {
+                bail!("unexpected path {path:?}");
+            }
+            if let Entry::File { hash, .. } = entry {
+                Blobs::check(hash)?;
+            }
+        }
+        let changed: Vec<(&String, &Entry)> = tree.iter().filter(|(p, e)| state.tree.get(*p) != Some(e)).collect();
+        let missing: BTreeSet<String> = changed
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Entry::File { hash, .. } if !blobs.has(hash) => Some(hash.clone()),
+                _ => None,
+            })
+            .collect();
+        fetch(missing.into_iter().collect())?;
+        let root = self.project();
+        let gone: Vec<String> = state.tree.keys().filter(|p| !tree.contains_key(*p)).cloned().collect();
+        // Until everything is written, the state on disk is that of no tree.
+        let first = !std::mem::replace(&mut state.synced, true);
+        for path in gone {
+            safefs::remove(&root, &path)?;
+            state.tree.remove(&path);
+            state.stamps.remove(&path);
+        }
+        for (path, entry) in changed {
+            state.tree.remove(path);
+            match entry {
+                Entry::File { hash, exec } => safefs::write(&root, path, &blobs.get(hash)?, *exec)?,
+                Entry::Link { target } => safefs::link(&root, path, target)?,
+            }
+            if !first {
+                state.touched.insert(path.clone());
+            }
+            let meta = fs::symlink_metadata(root.join(path))?;
+            state.stamps.insert(path.clone(), stamp(&meta));
+            state.tree.insert(path.clone(), entry.clone());
+        }
+        self.save(state)
+    }
+
+    /// Finds the project files that commands changed since the last look.
+    pub fn changes(&self, projectless: bool) -> Result<Vec<Change>> {
+        let mut state = self.lock();
+        let root = self.project();
+        let mut seen = BTreeSet::new();
+        let mut out = vec![];
+        let mut todo = vec![(root.clone(), String::new())];
+        while let Some((dir, prefix)) = todo.pop() {
+            for item in fs::read_dir(&dir)?.flatten() {
+                let Some(name) = item.file_name().to_str().map(String::from) else { continue };
+                let skip = name == ".lake" || (name == ".git" && !projectless) || name.starts_with(".lbs-tmp-");
+                if skip {
+                    continue;
+                }
+                let rel = format!("{prefix}{name}");
+                let Ok(meta) = item.metadata() else { continue };
+                if meta.is_dir() {
+                    todo.push((item.path(), rel + "/"));
+                    continue;
+                }
+                seen.insert(rel.clone());
+                if state.stamps.get(&rel) == Some(&stamp(&meta)) {
+                    continue;
+                }
+                let (after, data) = if meta.is_symlink() {
+                    let target = fs::read_link(item.path())?.to_string_lossy().into_owned();
+                    (Entry::Link { target }, vec![])
+                } else if meta.is_file() {
+                    let Ok(data) = safefs::read(&root, &rel) else { continue };
+                    let exec = meta.permissions().mode() & 0o100 != 0;
+                    (Entry::File { hash: blake3::hash(&data).to_hex().to_string(), exec }, data)
+                } else {
+                    continue;
+                };
+                state.stamps.insert(rel.clone(), stamp(&meta));
+                let before = state.tree.insert(rel.clone(), after.clone());
+                if before.as_ref() != Some(&after) {
+                    out.push(Change { path: rel, before, after: Some(after), data });
+                }
+            }
+        }
+        let gone: Vec<String> = state.tree.keys().filter(|p| !seen.contains(*p)).cloned().collect();
+        for path in gone {
+            state.stamps.remove(&path);
+            let before = state.tree.remove(&path);
+            out.push(Change { path, before, after: None, data: vec![] });
+        }
+        if !out.is_empty() {
+            self.save(&state)?;
+        }
+        Ok(out)
+    }
+
+    /// Checks out the dependencies that are not mounted, and drops the ones no longer used.
+    pub fn install(
+        &self,
+        state: &mut State,
+        wanted: &[(Package, PathBuf)],
+        mounted: &BTreeMap<String, PathBuf>,
+    ) -> Result<()> {
+        let into = self.project().join(".lake/packages");
+        if fs::symlink_metadata(&into).map_or(true, |m| !m.is_dir()) {
+            let _ = fs::remove_file(&into);
+            fs::create_dir_all(&into)?;
+        }
+        for (p, source) in wanted {
+            let to = into.join(&p.name);
+            if state.packages.get(&p.name) == Some(&p.rev) && to.join(".git").is_dir() {
+                continue;
+            }
+            state.packages.remove(&p.name);
+            clear(&to)?;
+            copy_tree(source, &to).with_context(|| format!("installing {}", p.name))?;
+            state.packages.insert(p.name.clone(), p.rev.clone());
+        }
+        for name in mounted.keys() {
+            // An empty directory to mount on.
+            let to = into.join(name);
+            let empty = to.is_dir() && fs::read_dir(&to)?.next().is_none();
+            if !empty || fs::symlink_metadata(&to)?.is_symlink() {
+                clear(&to)?;
+                fs::create_dir(&to)?;
+            }
+            state.packages.remove(name);
+        }
+        self.save(state)
+    }
+}
+
+fn clear(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => remove_tree(path),
+        Ok(_) => Ok(fs::remove_file(path)?),
+        Err(_) => Ok(()),
+    }
+}
+
+/// File contents by hash, shared by all workspaces.
+pub struct Blobs {
+    pub dir: PathBuf,
+}
+
+impl Blobs {
+    fn check(hash: &str) -> Result<()> {
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("bad hash {hash:?}");
+        }
+        Ok(())
+    }
+
+    fn path(&self, hash: &str) -> PathBuf {
+        self.dir.join(&hash[..2]).join(&hash[2..])
+    }
+
+    fn has(&self, hash: &str) -> bool {
+        self.path(hash).is_file()
+    }
+
+    pub fn get(&self, hash: &str) -> Result<Vec<u8>> {
+        let path = self.path(hash);
+        crate::deps::touch(&path);
+        fs::read(&path).context("a file changed while it was sent")
+    }
+
+    pub fn put(&self, data: &[u8]) -> Result<()> {
+        let path = self.path(&blake3::hash(data).to_hex());
+        fs::create_dir_all(path.parent().unwrap())?;
+        let tmp = self.dir.join(format!("tmp-{:?}", std::thread::current().id()).replace(['(', ')'], ""));
+        fs::write(&tmp, data)?;
+        Ok(fs::rename(tmp, path)?)
+    }
+}
+
+/// How much work waits for each module: its own expected time plus that of the slowest chain of
+/// modules importing it.
+pub fn weights(files: &HashMap<String, (Vec<String>, f64)>) -> HashMap<String, f64> {
+    let mut importers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (module, (imports, _)) in files {
+        for i in imports.iter().filter(|i| files.contains_key(*i)) {
+            importers.entry(i).or_default().push(module);
+        }
+    }
+    let mut done: HashMap<String, f64> = HashMap::new();
+    for start in files.keys() {
+        // Depth first without recursion; a cycle, which Lake will report, counts as no work.
+        let mut stack = vec![(start.as_str(), false)];
+        let mut open = BTreeSet::new();
+        while let Some((m, ready)) = stack.pop() {
+            if done.contains_key(m) {
+                continue;
+            }
+            let next = importers.get(m).map(Vec::as_slice).unwrap_or(&[]);
+            if ready || next.is_empty() {
+                let behind = next.iter().filter_map(|n| done.get(*n)).copied().fold(0.0, f64::max);
+                done.insert(m.to_string(), files[m].1 + behind);
+            } else if open.insert(m) {
+                stack.push((m, true));
+                stack.extend(next.iter().map(|n| (*n, false)));
+            }
+        }
+    }
+    done
+}
+
+/// The modules a file imports, read from its header.
+pub fn imports(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut comment = 0;
+    for line in text.lines() {
+        let line = line.trim();
+        if comment > 0 || line.starts_with("/-") {
+            comment += line.matches("/-").count();
+            comment = comment.saturating_sub(line.matches("-/").count());
+            continue;
+        }
+        let words: Vec<&str> = line.split("--").next().unwrap_or("").split_whitespace().collect();
+        if words.is_empty() || words == ["module"] || words == ["prelude"] {
+            continue;
+        }
+        let Some(at) = words.iter().position(|w| *w == "import") else { break };
+        if words[..at].iter().any(|w| !matches!(*w, "public" | "meta" | "private")) {
+            break;
+        }
+        out.extend(words[at + 1..].iter().filter(|w| **w != "all").map(|w| w.to_string()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers() {
+        let text = "/-\nCopyright\n-/\nmodule\n\npublic import A.B -- why\nimport all C\nmeta import D\n\ntheorem import_x : True\n";
+        assert_eq!(imports(text), ["A.B", "C", "D"]);
+    }
+
+    #[test]
+    fn longest_chain() {
+        let f = |i: &[&str], t: f64| (i.iter().map(|s| s.to_string()).collect(), t);
+        let files = HashMap::from([
+            ("A".into(), f(&[], 1.0)),
+            ("B".into(), f(&["A"], 5.0)),
+            ("C".into(), f(&["A"], 2.0)),
+            ("D".into(), f(&["C"], 9.0)),
+            ("X".into(), f(&["Y"], 1.0)),
+            ("Y".into(), f(&["X"], 1.0)),
+        ]);
+        let w = weights(&files);
+        assert_eq!((w["A"], w["C"], w["B"]), (12.0, 11.0, 5.0));
+    }
+
+    #[test]
+    fn links_do_not_lead_out() {
+        let dir = std::env::temp_dir().join(format!("lbs-test-{}", std::process::id()));
+        let w = Workspace::open(dir.clone(), "w".into()).unwrap();
+        std::os::unix::fs::symlink("/etc", w.project().join("out")).unwrap();
+        assert!(safefs::read(&w.project(), "out/hostname").is_err());
+        // Writing replaces the link instead of following it.
+        safefs::write(&w.project(), "out/new", b"x", false).unwrap();
+        assert!(w.project().join("out").symlink_metadata().unwrap().is_dir());
+        assert!(safefs::write(&w.project(), "../up", b"x", false).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -1,0 +1,397 @@
+//! Runs a real server and pods without Lean. Needs bubblewrap and an elan toolchain; set
+//! `LBS_TEST_TOOLCHAIN` to choose one (default `leanprover/lean4:v4.32.0`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_lean-build-server");
+const ROOT: &str = "/task/work";
+
+fn toolchains() -> PathBuf {
+    let home = std::env::var("ELAN_HOME").unwrap_or_else(|_| std::env::var("HOME").unwrap() + "/.elan");
+    PathBuf::from(home).join("toolchains")
+}
+
+fn toolchain() -> String {
+    std::env::var("LBS_TEST_TOOLCHAIN").unwrap_or_else(|_| "leanprover/lean4:v4.32.0".into())
+}
+
+struct Server {
+    dir: PathBuf,
+    child: Child,
+    address: String,
+}
+
+impl Server {
+    fn start(remote: bool) -> Server {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = PathBuf::from(format!("{}/{}-{n}", env!("CARGO_TARGET_TMPDIR"), std::process::id()));
+        let _ = Command::new("chmod").args(["-R", "u+w"]).arg(&dir).stderr(Stdio::null()).status();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        for tool in ["lake", "lean"] {
+            fs::copy(PROGRAM, dir.join("bin").join(tool)).unwrap();
+        }
+        fs::write(dir.join("token"), "secret\n").unwrap();
+        let address = if remote {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            format!("127.0.0.1:{port}")
+        } else {
+            format!("unix:{}/socket", dir.display())
+        };
+        let config = format!(
+            "listen = [{address:?}]\ntoken_file = {:?}\ndata_dir = {:?}\ncores = 3\nmemory_mb = 6000\ntoolchain_dirs = [{:?}]\n",
+            dir.join("token"),
+            dir.join("data"),
+            toolchains()
+        );
+        fs::write(dir.join("config.toml"), config).unwrap();
+        let mut server = Server { child: Server::spawn(&dir), dir, address };
+        server.wait();
+        server
+    }
+
+    fn spawn(dir: &Path) -> Child {
+        let log = fs::File::options().create(true).append(true).open(dir.join("log")).unwrap();
+        Command::new(PROGRAM).arg("serve").arg(dir.join("config.toml")).stderr(log).spawn().unwrap()
+    }
+
+    fn wait(&mut self) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !self.log().contains("listening") {
+            assert!(Instant::now() < until && self.child.try_wait().unwrap().is_none(), "{}", self.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.dir.join("log")).unwrap_or_default()
+    }
+
+    fn pod(&self, name: &str) -> Pod<'_> {
+        let dir = self.dir.join(name);
+        fs::create_dir_all(dir.join("T")).unwrap();
+        fs::write(dir.join("lean-toolchain"), toolchain() + "\n").unwrap();
+        let config = "name = \"t\"\ndefaultTargets = [\"T\", \"app\"]\n[[lean_lib]]\nname = \"T\"\n\
+                      [[lean_exe]]\nname = \"app\"\nroot = \"Main\"\n";
+        fs::write(dir.join("lakefile.toml"), config).unwrap();
+        let pod = Pod { server: self, dir };
+        pod.write("T/A.lean", "def a := 1\n");
+        pod.write("T/B.lean", "import T.A\ntheorem ab : a = 1 := rfl\n#check ab\n");
+        pod.write("T/C.lean", "import T.B\ndef c := a + 1\ntheorem s : c = 2 := by sorry\n");
+        pod.write("T.lean", "import T.C\n");
+        pod.write("Main.lean", "import T\ndef main (args : List String) : IO Unit := IO.println s!\"c={c} {args}\"\n");
+        pod
+    }
+
+    fn count(&self, what: &str) -> u64 {
+        let out = Command::new(PROGRAM)
+            .arg("status")
+            .env("LBS_ADDRESS", &self.address)
+            .env("LBS_TOKEN", "secret")
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v[what].as_u64().unwrap()
+    }
+
+    fn processes(&self, what: &str) -> usize {
+        let out = Command::new("pgrep").args(["-f", what]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().count()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if !std::thread::panicking() {
+            let _ = Command::new("chmod").args(["-R", "u+w"]).arg(&self.dir).status();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+struct Pod<'a> {
+    server: &'a Server,
+    dir: PathBuf,
+}
+
+/// A system without Lean, with the project at its usual place.
+fn sandbox(dir: &Path) -> Command {
+    let mut c = Command::new("bwrap");
+    c.args(["--die-with-parent", "--unshare-pid", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--clearenv"]);
+    c.args(["--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--symlink", "usr/bin", "/bin"]);
+    c.args(["--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--setenv", "HOME", "/tmp"]);
+    c.arg("--bind").arg(dir).arg(ROOT).args(["--chdir", ROOT]).stdin(Stdio::null());
+    c
+}
+
+impl Pod<'_> {
+    fn write(&self, path: &str, text: &str) {
+        fs::write(self.dir.join(path), text).unwrap();
+    }
+
+    fn command(&self, script: &str) -> Command {
+        let mut c = sandbox(&self.dir);
+        c.arg("--ro-bind").arg(self.server.dir.join("bin")).arg("/opt/thin");
+        if let Some(socket) = self.server.address.strip_prefix("unix:") {
+            c.args(["--bind", socket, "/run/server"]).args(["--setenv", "LBS_ADDRESS", "unix:/run/server"]);
+        } else {
+            c.args(["--setenv", "LBS_ADDRESS", &self.server.address]);
+        }
+        c.args(["--setenv", "PATH", "/opt/thin:/usr/bin", "--setenv", "LBS_TOKEN", "secret"]);
+        c.args(["bash", "-c", script]);
+        c
+    }
+
+    fn run(&self, script: &str) -> (i32, String) {
+        finish(self.command(script))
+    }
+
+    /// The same script with the real toolchain and nothing of ours, on a copy of the project.
+    fn stock(&self, script: &str) -> (i32, String) {
+        let copy = self.dir.with_extension("stock");
+        if !copy.exists() {
+            fs::create_dir(&copy).unwrap();
+        }
+        let sources = "cp -a T T.lean Main.lean lakefile.toml lean-toolchain";
+        assert!(Command::new("bash")
+            .args(["-c", &format!("{sources} \"$0\"")])
+            .arg(&copy)
+            .current_dir(&self.dir)
+            .status()
+            .unwrap()
+            .success());
+        let mut c = sandbox(&copy);
+        let real = toolchains().join(toolchain().replace('/', "--").replace(':', "---"));
+        c.arg("--ro-bind").arg(fs::canonicalize(real).unwrap()).arg("/lean/toolchain");
+        c.args(["--setenv", "PATH", "/lean/toolchain/bin:/usr/bin", "bash", "-c", script]);
+        finish(c)
+    }
+}
+
+fn finish(mut c: Command) -> (i32, String) {
+    let out = c.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    (out.status.code().unwrap_or(-1), text)
+}
+
+/// Output without times and without the order in which independent modules finish.
+fn normal(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|l| !l.contains("no previous manifest") && !l.contains("toolchain not updated"))
+        .map(|l| {
+            let l = match (l.find(" ["), l.find("] ")) {
+                (Some(a), Some(b)) if a < b && a < 6 => format!("{}{}", &l[..a], &l[b + 1..]),
+                _ => l.to_string(),
+            };
+            match l.rfind(" (") {
+                Some(at) if l.ends_with("s)") => l[..at].to_string(),
+                _ => l,
+            }
+        })
+        .collect();
+    lines.sort();
+    lines
+}
+
+fn behaves_like_stock(remote: bool) {
+    let server = Server::start(remote);
+    let pod = server.pod("a");
+    let same = |script: &str| {
+        let (ours, stock) = (pod.run(script), pod.stock(script));
+        assert_eq!((ours.0, normal(&ours.1)), (stock.0, normal(&stock.1)), "{script}\n{}\n{}", ours.1, stock.1);
+        ours
+    };
+    assert_eq!(same("lake build").0, 0);
+    same("lake build");
+    same("lake env lean T/C.lean");
+    same("lake lean T/B.lean");
+    same("cd T && lake env lean C.lean");
+    assert!(same("lake exe app 'two words' x").1.contains("c=2 [two words, x]"));
+    assert_eq!(same("echo '#eval 1+1' | lake env lean --stdin").1, "2\n");
+    same("mkdir -p '/tmp/x y' && echo 'example : 1 = 2 := rfl' > '/tmp/x y/t.lean' && lean '/tmp/x y/t.lean'");
+    same("lake build Nope");
+    same("lean --version");
+    same("lake env printenv LEAN_PATH");
+    pod.write("T/B.lean", "import T.A\ntheorem ab : a = 2 := rfl\n");
+    assert_eq!(same("lake build").0, 1);
+    assert_eq!(same("lake build").0, 1);
+    pod.write("T/B.lean", "import T.A\ntheorem ab : a = 1 := by\n");
+    assert_eq!(same("lake build").0, 1);
+    pod.write("T/B.lean", "import T.A\n-- better\ntheorem ab : a = 1 := rfl\n");
+    assert_eq!(same("lake build").0, 0);
+    assert_eq!(fs::read_dir(pod.dir.join(".lake")).unwrap().count(), 1, "only our index is in the pod's .lake");
+}
+
+#[test]
+fn behaves_like_stock_locally() {
+    behaves_like_stock(false);
+}
+
+#[test]
+fn behaves_like_stock_remotely() {
+    behaves_like_stock(true);
+}
+
+#[test]
+fn nothing_is_compiled_twice() {
+    let mut server = Server::start(false);
+    let slow = "import T.A\nset_option maxRecDepth 100000 in\n#eval (List.range 3000000).foldl (· + ·) 0\n";
+    {
+        let (a, b) = (server.pod("a"), server.pod("b"));
+        a.write("T/B.lean", slow);
+        b.write("T/B.lean", slow);
+        // At the same time: whoever comes second waits for the first.
+        let (one, two) = (a.command("lake build T").output(), b.command("lake build T").output());
+        assert!(one.unwrap().status.success() && two.unwrap().status.success());
+        assert_eq!(server.count("compiled"), 4);
+        std::thread::scope(|s| {
+            for pod in [&a, &b] {
+                pod.write("T/A.lean", "def a := 1\n-- new\n#eval (List.range 2000000).foldl (· + ·) 0\n");
+            }
+            let runs: Vec<_> = [&a, &b].map(|p| s.spawn(|| p.run("lake build T"))).into();
+            runs.into_iter().for_each(|r| assert_eq!(r.join().unwrap().0, 0));
+        });
+        // `A` once more, and what follows only if its result differs.
+        assert!(server.count("compiled") <= 8, "{}", server.count("compiled"));
+        assert!(server.count("joined") + server.count("from_results") >= 5);
+    }
+    // Results outlive the server.
+    let before = server.pod("c");
+    before.write("T/B.lean", slow);
+    drop(before);
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    fs::write(server.dir.join("log"), "").unwrap();
+    server.child = Server::spawn(&server.dir);
+    server.wait();
+    let c = Pod { server: &server, dir: server.dir.join("c") };
+    assert_eq!(c.run("lake build T").0, 0);
+    assert_eq!(server.count("compiled"), 0);
+}
+
+#[test]
+fn files_written_and_edited() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    pod.write("gen.lean", "def main : IO Unit := IO.FS.writeFile \"New.lean\" \"-- made\\n\"\n");
+    assert_eq!(pod.run("lake env lean --run gen.lean").0, 0);
+    assert_eq!(fs::read_to_string(pod.dir.join("New.lean")).unwrap(), "-- made\n");
+    // An edit made while the command runs wins.
+    pod.write(
+        "gen.lean",
+        "def main : IO Unit := do\n  IO.sleep 2500\n  IO.FS.writeFile \"New.lean\" \"-- theirs\\n\"\n",
+    );
+    let (code, text) = pod.run("(sleep 1; echo '-- mine' > New.lean) & lake env lean --run gen.lean; wait");
+    assert!(code == 0 && text.contains("kept the version here"), "{text}");
+    assert_eq!(fs::read_to_string(pod.dir.join("New.lean")).unwrap(), "-- mine\n");
+    // The next command sees it, and deletions travel both ways.
+    pod.write(
+        "gen.lean",
+        "def main : IO Unit := do\n  IO.print (← IO.FS.readFile \"New.lean\")\n  IO.FS.removeFile \"New.lean\"\n",
+    );
+    assert_eq!(pod.run("lake env lean --run gen.lean"), (0, "-- mine\n".into()));
+    assert!(!pod.dir.join("New.lean").exists());
+    fs::remove_file(pod.dir.join("T/C.lean")).unwrap();
+    assert_eq!(pod.run("lake build T").0, 1);
+}
+
+#[test]
+fn a_file_read_while_compiling_counts_as_input() {
+    let server = Server::start(false);
+    let (a, b) = (server.pod("a"), server.pod("b"));
+    let text = "import Lean\nopen Lean Elab Command in\nelab \"load\" : command => do\n  logInfo (← IO.FS.readFile \"note.txt\")\nload\n";
+    for (pod, note) in [(&a, "first"), (&b, "second")] {
+        pod.write("T/A.lean", text);
+        pod.write("note.txt", note);
+        let (code, out) = pod.run("lake build T.A");
+        assert!(code == 0 && out.contains(note), "{out}");
+    }
+    // The macro may come from an import, where the text of the file does not show it.
+    for (pod, note) in [(&a, "third"), (&b, "fourth")] {
+        pod.write("T/A.lean", &text.replace("load\n", "\n").replace("elab \"", "elab \"load"));
+        pod.write("T/A.lean", &text[..text.len() - 5]);
+        pod.write("T/B.lean", "import T.A\nload\n");
+        pod.write("note.txt", note);
+        let (code, out) = pod.run("lake build T.B");
+        assert!(code == 0 && out.contains(note), "{out}");
+    }
+}
+
+#[test]
+fn stopping_a_command_stops_its_work() {
+    let server = Server::start(true);
+    let pod = server.pod("a");
+    pod.write("T/A.lean", "#eval (IO.sleep 60123 : IO Unit)\n");
+    let (code, _) = pod.run("timeout 3 lake build T.A");
+    assert_eq!(code, 124);
+    let data = server.dir.join("data").display().to_string();
+    let until = Instant::now() + Duration::from_secs(5);
+    while server.processes(&format!("bwrap.*{data}")) > 0 {
+        assert!(Instant::now() < until, "still running");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Two wait for the same file; one leaving does not disturb the other.
+    let other = server.pod("b");
+    for p in [&pod, &other] {
+        p.write("T/A.lean", "#eval (IO.sleep 5000 : IO Unit)\n");
+    }
+    std::thread::scope(|s| {
+        let first = s.spawn(|| pod.run("timeout 3 lake build T.A"));
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(other.run("lake build T.A").0, 0);
+        assert_eq!(first.join().unwrap().0, 124);
+    });
+    assert_eq!(server.count("joined"), 1);
+}
+
+#[test]
+fn strangers_and_servers_that_are_down() {
+    let server = Server::start(true);
+    let pod = server.pod("a");
+    let (code, text) = pod.run("LBS_TOKEN=wrong lake build");
+    assert!(code == 75 && text.contains("token"), "{text}");
+    let (code, text) = pod.run("LBS_ADDRESS=127.0.0.1:1 LBS_WAIT_SECONDS=1 lake build");
+    assert!(code == 75 && text.contains("cannot reach"), "{text}");
+    let (code, text) = pod.run("lake serve");
+    assert!(code == 75 && text.contains("language servers"), "{text}");
+    let (code, text) = pod.run("cd /tmp && lake new thing && cat thing/lean-toolchain && cd thing && lake build");
+    assert_eq!(code, 0, "{text}");
+}
+
+#[test]
+fn unfinished_files_resume() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    // Slow enough to be worth it, with the edits below the slow part.
+    let head = "import Lean\nset_option maxHeartbeats 0\nset_option maxRecDepth 100000\n\
+                theorem slow : (List.range 2500).foldl (· + ·) 0 = 3123750 := by decide\n";
+    let body = "example : (List.range 1500).foldr (· + ·) 0 = 1124250 := by decide\n".repeat(3);
+    let head = format!("{head}{body}");
+    pod.write("T/A.lean", &head);
+    let start = Instant::now();
+    assert_eq!(pod.run("lake env lean T/A.lean").0, 0);
+    let whole = start.elapsed();
+    if whole < Duration::from_secs(3) {
+        eprintln!("skipped: the example takes only {whole:?} here");
+        return;
+    }
+    let until = Instant::now() + Duration::from_secs(90);
+    while server.count("states_saved") == 0 {
+        assert!(Instant::now() < until, "no state was saved: {}", server.log());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    pod.write("T/A.lean", &format!("{head}theorem last : 1 = 2 := rfl\n"));
+    let start = Instant::now();
+    let (code, text) = pod.run("lake env lean T/A.lean");
+    assert!(code == 1 && text.contains("T/A.lean:8:"), "{text}");
+    assert_eq!(server.count("resumed"), 1);
+    assert!(start.elapsed() < whole / 2, "{:?} against {whole:?}", start.elapsed());
+}

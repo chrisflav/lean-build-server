@@ -1,0 +1,499 @@
+//! What the pods run as `lake` and `lean`: it sends the project's files and the command to the
+//! server, relays input and output, and applies the changes the command made to project files.
+
+use crate::net::{Stream, PING};
+use crate::wire::{self, Change, Entry, Extra, Hello, Kind, Source, Tree};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+const MAX_FILES: usize = 60_000;
+const MAX_BYTES: u64 = 1 << 30;
+/// The exit code for trouble with the server rather than with the command (`EX_TEMPFAIL`).
+pub const TROUBLE: i32 = 75;
+
+#[derive(Default, Deserialize)]
+struct Settings {
+    address: Option<String>,
+    token: Option<String>,
+    token_file: Option<String>,
+    wait_seconds: Option<u64>,
+    sources: Option<bool>,
+}
+
+fn settings() -> Result<Settings> {
+    let path = std::env::var("LBS_CONFIG").unwrap_or_else(|_| "/etc/lean-build-server/client.toml".into());
+    let mut s: Settings = match fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text).with_context(|| path.clone())?,
+        Err(_) => Settings::default(),
+    };
+    let var = |name: &str| std::env::var(name).ok();
+    s.address = var("LBS_ADDRESS").or(s.address);
+    s.token = var("LBS_TOKEN").or(s.token);
+    s.token_file = var("LBS_TOKEN_FILE").or(s.token_file);
+    if let Some(v) = var("LBS_WAIT_SECONDS") {
+        s.wait_seconds = Some(v.parse().context("LBS_WAIT_SECONDS")?);
+    }
+    if let Some(v) = var("LBS_SOURCES") {
+        s.sources = Some(v != "0");
+    }
+    if s.token.is_none() {
+        if let Some(file) = &s.token_file {
+            s.token = Some(fs::read_to_string(file).with_context(|| file.clone())?.trim().to_string());
+        }
+    }
+    Ok(s)
+}
+
+fn connect(s: &Settings) -> Result<Stream> {
+    let address = s.address.as_deref().context("no server is configured: set LBS_ADDRESS")?;
+    let until = Instant::now() + Duration::from_secs(s.wait_seconds.unwrap_or(120));
+    let mut told = false;
+    loop {
+        match Stream::connect(address) {
+            Ok(stream) => return Ok(stream),
+            Err(e) if Instant::now() < until => {
+                if !told {
+                    eprintln!("lean-build-server: waiting for the server at {address} ({e})");
+                    told = true;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => bail!("cannot reach the server at {address}: {e}"),
+        }
+    }
+}
+
+pub fn status() -> Result<i32> {
+    let s = settings()?;
+    let mut stream = connect(&s)?;
+    wire::send_json(&mut stream, Kind::Hello, &hello(&s, true))?;
+    loop {
+        match wire::recv(&mut stream)? {
+            (Kind::Stdout, data) => std::io::stdout().write_all(&data)?,
+            (Kind::Exit, _) => return Ok(0),
+            (Kind::Fail, data) => bail!("{}", String::from_utf8_lossy(&data)),
+            _ => {}
+        }
+    }
+}
+
+fn hello(s: &Settings, status: bool) -> Hello {
+    Hello {
+        version: wire::VERSION,
+        token: s.token.clone().unwrap_or_default(),
+        status,
+        workspace: String::new(),
+        root: String::new(),
+        cwd: String::new(),
+        argv: vec![],
+        env: BTreeMap::new(),
+        toolchain: None,
+        projectless: false,
+        extra: vec![],
+        tree: String::new(),
+        sources: BTreeMap::new(),
+        want_sources: s.sources.unwrap_or(true),
+    }
+}
+
+pub fn run(tool: &str, mut args: Vec<String>) -> Result<i32> {
+    let s = settings()?;
+    let mut toolchain = std::env::var("ELAN_TOOLCHAIN").ok().filter(|t| !t.is_empty());
+    if args.first().map_or(false, |a| a.starts_with('+')) {
+        toolchain = Some(args.remove(0)[1..].to_string());
+    }
+    let cwd = std::env::current_dir()?;
+    let start = lake_dir(tool, &args).map_or_else(|| cwd.clone(), |d| cwd.join(d));
+    let start = fs::canonicalize(&start).unwrap_or(start);
+    let cwd = fs::canonicalize(&cwd)?;
+    let creates = tool == "lake" && matches!(args.first().map(String::as_str), Some("new" | "init"));
+    let root = if creates { None } else { project_root(&start) };
+    let projectless = root.is_none();
+    let root = root.unwrap_or_else(|| cwd.clone());
+
+    let mut index = Index::load(&root, projectless);
+    let tree = if projectless { Tree::new() } else { index.scan(&root)? };
+    if toolchain.is_none() {
+        toolchain = fs::read_to_string(root.join("lean-toolchain")).ok().map(|t| t.trim().to_string());
+    }
+    let mut h = hello(&s, false);
+    h.workspace = index.workspace.clone();
+    h.root = text(&root)?;
+    h.cwd = text(&cwd)?;
+    h.toolchain = toolchain;
+    h.projectless = projectless;
+    h.extra = extra_files(&args, &cwd, &root, projectless)?;
+    h.tree = wire::tree_digest(&tree);
+    h.sources = held_sources(&root);
+    h.argv = std::iter::once(tool.to_string()).chain(args).collect();
+    h.env = std::env::vars()
+        .filter(|(k, _)| {
+            (k.starts_with("LEAN_") || k.starts_with("LAKE_")) && !k.contains("KEY") && !k.contains("TOKEN")
+        })
+        .filter(|(k, _)| !matches!(k.as_str(), "LEAN_SYSROOT" | "LAKE_HOME" | "LAKE" | "LEAN" | "LEAN_PATH"))
+        .collect();
+
+    let mut stream = connect(&s)?;
+    wire::send_json(&mut stream, Kind::Hello, &h)?;
+    drop(h);
+    let writer = Arc::new(Mutex::new(stream.try_clone()?));
+    {
+        let writer = writer.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(PING);
+            if wire::send(&mut *writer.lock().unwrap(), Kind::Ping, &[]).is_err() {
+                return;
+            }
+        });
+    }
+    let lost = "the connection to the server was lost; the command was stopped";
+    let mut started = false;
+    loop {
+        let (kind, data) = wire::recv(&mut stream).context(lost)?;
+        match kind {
+            Kind::Ping => continue,
+            Kind::Fail => bail!("{}", String::from_utf8_lossy(&data)),
+            Kind::TreeKnown => {}
+            Kind::NeedManifest => {
+                wire::send_json(&mut *writer.lock().unwrap(), Kind::Manifest, &tree)?;
+                continue;
+            }
+            Kind::NeedBlobs => send_blobs(&writer, &root, &tree, wire::from_json(&data)?)?,
+            Kind::Stdout => {
+                let mut out = std::io::stdout().lock();
+                if out.write_all(&data).and_then(|_| out.flush()).is_err() {
+                    // The reader went away, as in `lake build | head`.
+                    return Ok(141);
+                }
+            }
+            Kind::Stderr => {
+                let _ = std::io::stderr().write_all(&data);
+            }
+            Kind::File => apply(&root, &tree, wire::from_json(&data)?)?,
+            Kind::Source => store_source(&root, wire::from_json(&data)?)?,
+            Kind::Exit => {
+                index.save(&root);
+                return Ok(i32::from_be_bytes(data[..4].try_into()?));
+            }
+            _ => bail!("unexpected {kind:?} from the server"),
+        }
+        if !started && matches!(kind, Kind::TreeKnown | Kind::NeedBlobs) {
+            started = true;
+            pump_stdin(writer.clone());
+        }
+    }
+}
+
+fn text(path: &Path) -> Result<String> {
+    Ok(path.to_str().with_context(|| format!("{path:?} is not valid UTF-8"))?.to_string())
+}
+
+fn lake_dir(tool: &str, args: &[String]) -> Option<String> {
+    if tool != "lake" {
+        return None;
+    }
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--" {
+            return None;
+        } else if a == "-d" || a == "--dir" {
+            return it.next().cloned();
+        } else if let Some(d) = a.strip_prefix("--dir=").or_else(|| a.strip_prefix("-d=")) {
+            return Some(d.to_string());
+        } else if !a.starts_with('-') {
+            // Lake's own options may follow the command, a tool's options follow `env` and `exe`.
+            if matches!(a.as_str(), "env" | "exe" | "exec") {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// The nearest directory with a Lake configuration or a toolchain file, but never a dependency.
+fn project_root(from: &Path) -> Option<PathBuf> {
+    let from = match text(from).ok()?.split_once("/.lake/") {
+        Some((outer, _)) => PathBuf::from(outer),
+        None => from.to_path_buf(),
+    };
+    let has = |names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        from.ancestors().find(|d| names.iter().any(|n| d.join(n).is_file())).map(Path::to_path_buf)
+    };
+    has(&["lakefile.toml", "lakefile.lean"]).or_else(|| has(&["lean-toolchain"]))
+}
+
+fn extra_files(args: &[String], cwd: &Path, root: &Path, projectless: bool) -> Result<Vec<Extra>> {
+    let mut out = vec![];
+    let mut seen = BTreeSet::new();
+    for a in args {
+        let Ok(path) = fs::canonicalize(cwd.join(a)) else { continue };
+        let outside = projectless || !path.starts_with(root) || path.starts_with(root.join(".lake"));
+        if !path.is_file() || !outside || path.starts_with(root.join(".lake/packages")) {
+            continue;
+        }
+        // The path as the command will use it, so that messages name it the same way.
+        let named = normal(&cwd.join(a));
+        if fs::metadata(&path)?.len() < 64 << 20 && seen.insert(named.clone()) {
+            out.push(Extra { path: text(&named)?, text: fs::read(&path)? });
+        }
+    }
+    Ok(out)
+}
+
+fn normal(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Remembers file hashes between runs, and names this checkout to the server.
+#[derive(Default, Serialize, Deserialize)]
+struct Index {
+    workspace: String,
+    files: BTreeMap<String, Stamp>,
+    #[serde(skip)]
+    changed: bool,
+    #[serde(skip)]
+    keep: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Stamp {
+    size: u64,
+    mtime: i128,
+    inode: u64,
+    hash: String,
+}
+
+impl Index {
+    fn path(root: &Path) -> PathBuf {
+        root.join(".lake/build-server.json")
+    }
+
+    fn load(root: &Path, projectless: bool) -> Index {
+        let mut index: Index = if projectless {
+            Index::default()
+        } else {
+            fs::read(Self::path(root)).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
+        };
+        index.keep = !projectless;
+        if index.workspace.is_empty() {
+            let mut noise = [0u8; 16];
+            if fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut noise)).is_err() {
+                noise[..4].copy_from_slice(&std::process::id().to_ne_bytes());
+            }
+            index.workspace = blake3::hash(&noise).to_hex()[..32].to_string();
+            index.changed = true;
+        }
+        index
+    }
+
+    fn save(&self, root: &Path) {
+        if !self.keep || !self.changed {
+            return;
+        }
+        // Only a cache: a checkout that cannot be written to works without it.
+        let path = Self::path(root);
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        let write = || -> Result<()> {
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&tmp, serde_json::to_vec(self)?)?;
+            Ok(fs::rename(&tmp, &path)?)
+        };
+        let _ = write();
+    }
+
+    fn scan(&mut self, root: &Path) -> Result<Tree> {
+        let mut tree = Tree::new();
+        let mut files = BTreeMap::new();
+        let mut bytes = 0;
+        let now = nanos(SystemTime::now());
+        let mut todo = vec![(root.to_path_buf(), String::new())];
+        while let Some((dir, prefix)) = todo.pop() {
+            for item in fs::read_dir(&dir).with_context(|| dir.display().to_string())? {
+                let item = item?;
+                let name = item.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if matches!(name, ".git" | ".lake") {
+                    continue;
+                }
+                let rel = format!("{prefix}{name}");
+                let kind = item.file_type()?;
+                if kind.is_dir() {
+                    todo.push((item.path(), rel + "/"));
+                } else if kind.is_symlink() {
+                    if let Some(target) = fs::read_link(item.path())?.to_str() {
+                        tree.insert(rel, Entry::Link { target: target.into() });
+                    }
+                } else if kind.is_file() {
+                    let meta = match item.metadata() {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    bytes += meta.len();
+                    let mtime = meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128;
+                    let old = self.files.get(&rel).filter(|o| {
+                        // A file touched just before it was hashed may have changed since, unseen.
+                        o.size == meta.len() && o.mtime == mtime && o.inode == meta.ino() && now - mtime > 2_000_000_000
+                    });
+                    let stamp = match old {
+                        Some(o) => o.clone(),
+                        None => {
+                            let Ok(data) = fs::read(item.path()) else {
+                                bail!("cannot read {}", item.path().display());
+                            };
+                            let hash = blake3::hash(&data).to_hex().to_string();
+                            Stamp { size: meta.len(), mtime, inode: meta.ino(), hash }
+                        }
+                    };
+                    let exec = meta.permissions().mode() & 0o100 != 0;
+                    tree.insert(rel.clone(), Entry::File { hash: stamp.hash.clone(), exec });
+                    files.insert(rel, stamp);
+                }
+                if tree.len() > MAX_FILES || bytes > MAX_BYTES {
+                    bail!(
+                        "{} holds more than {MAX_FILES} files or {} MB; is it a Lean project?",
+                        root.display(),
+                        MAX_BYTES >> 20
+                    );
+                }
+            }
+        }
+        self.changed |= files != self.files;
+        self.files = files;
+        Ok(tree)
+    }
+}
+
+fn nanos(t: SystemTime) -> i128 {
+    t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128)
+}
+
+fn send_blobs(writer: &Mutex<Stream>, root: &Path, tree: &Tree, wanted: Vec<String>) -> Result<()> {
+    let wanted: BTreeSet<String> = wanted.into_iter().collect();
+    let mut sent = BTreeSet::new();
+    for (path, entry) in tree {
+        let Entry::File { hash, .. } = entry else { continue };
+        if !wanted.contains(hash) || !sent.insert(hash) {
+            continue;
+        }
+        // The server hashes what it gets, so an edit in this moment is noticed there.
+        let data = fs::read(root.join(path)).with_context(|| format!("{path} disappeared while it was sent"))?;
+        wire::send(&mut *writer.lock().unwrap(), Kind::Blob, &lz4_flex::compress_prepend_size(&data))?;
+    }
+    wire::send(&mut *writer.lock().unwrap(), Kind::BlobsDone, &[])
+}
+
+fn pump_stdin(writer: Arc<Mutex<Stream>>) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = match std::io::stdin().read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => 0,
+            };
+            let kind = if n == 0 { Kind::StdinEof } else { Kind::Stdin };
+            if wire::send(&mut *writer.lock().unwrap(), kind, &buf[..n]).is_err() || n == 0 {
+                return;
+            }
+        }
+    });
+}
+
+/// Applies a change the command made, unless the file was edited here in the meantime.
+fn apply(root: &Path, tree: &Tree, change: Change) -> Result<()> {
+    wire::relative_parts(&change.path)?;
+    let path = root.join(&change.path);
+    let now = current(&path);
+    if now == change.after {
+        return Ok(());
+    }
+    if now != change.before || tree.get(&change.path) != change.before.as_ref() {
+        eprintln!("lean-build-server: {} was changed here and by the command; kept the version here", change.path);
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match change.after {
+        None => fs::remove_file(&path)?,
+        Some(Entry::Link { target }) => {
+            let _ = fs::remove_file(&path);
+            symlink(target, &path)?;
+        }
+        Some(Entry::File { exec, .. }) => {
+            let tmp = path.with_file_name(format!(".lbs-{}", std::process::id()));
+            fs::write(&tmp, &change.data)?;
+            let mode = fs::metadata(&path).map_or(0o644, |m| m.permissions().mode() & 0o666);
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { mode | 0o111 } else { mode }))?;
+            fs::rename(&tmp, &path)?;
+        }
+    }
+    Ok(())
+}
+
+fn current(path: &Path) -> Option<Entry> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.is_symlink() {
+        return Some(Entry::Link { target: fs::read_link(path).ok()?.to_str()?.into() });
+    }
+    let hash = blake3::hash(&fs::read(path).ok()?).to_hex().to_string();
+    Some(Entry::File { hash, exec: meta.permissions().mode() & 0o100 != 0 })
+}
+
+const MARK: &str = ".build-server-rev";
+
+/// Dependencies present here, so that the server sends only the missing sources.
+fn held_sources(root: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for item in fs::read_dir(root.join(".lake/packages")).into_iter().flatten().flatten() {
+        let Some(name) = item.file_name().to_str().map(String::from) else { continue };
+        if name.starts_with('.') {
+            continue;
+        }
+        // A checkout that did not come from the server is the user's own and stays.
+        let rev = fs::read_to_string(item.path().join(MARK)).unwrap_or_else(|_| "own".into());
+        out.insert(name, rev.trim().to_string());
+    }
+    out
+}
+
+fn store_source(root: &Path, source: Source) -> Result<()> {
+    wire::relative_parts(&source.package)?;
+    let packages = root.join(".lake/packages");
+    let tmp = packages.join(format!(".{}-{}", source.package, std::process::id()));
+    for (path, data) in &source.files {
+        wire::relative_parts(path)?;
+        let to = tmp.join(path);
+        fs::create_dir_all(to.parent().unwrap())?;
+        fs::write(to, data)?;
+    }
+    if source.last {
+        fs::create_dir_all(&tmp)?;
+        fs::write(tmp.join(MARK), &source.rev)?;
+        let to = packages.join(&source.package);
+        if to.exists() {
+            fs::remove_dir_all(&to)?;
+        }
+        fs::rename(&tmp, &to)?;
+    }
+    Ok(())
+}
