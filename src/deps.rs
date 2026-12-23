@@ -5,6 +5,7 @@
 //! dependency is checked out into the workspace; its modules come from the shared results.
 
 use crate::config::Config;
+use crate::objects::Objects;
 use crate::sandbox::{Bwrap, TOOLCHAIN};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -52,6 +53,7 @@ struct Manifest {
 
 pub struct Deps {
     config: Arc<Config>,
+    objects: Arc<Objects>,
     toolchains: Mutex<HashMap<String, Arc<Toolchain>>>,
     bases: Mutex<HashMap<String, Arc<Base>>>,
     /// One lock per thing that is being fetched, so that it is fetched once.
@@ -93,8 +95,8 @@ pub fn packages(manifest: &[u8]) -> Result<(Vec<Package>, Vec<serde_json::Value>
 }
 
 impl Deps {
-    pub fn new(config: Arc<Config>) -> Deps {
-        Deps { config, toolchains: Mutex::default(), bases: Mutex::default(), locks: Mutex::default() }
+    pub fn new(config: Arc<Config>, objects: Arc<Objects>) -> Deps {
+        Deps { config, objects, toolchains: Mutex::default(), bases: Mutex::default(), locks: Mutex::default() }
     }
 
     fn lock(&self, what: &str) -> Arc<Mutex<()>> {
@@ -338,7 +340,12 @@ impl Deps {
             }
         }
         remove_tree(&archives)?;
-        let digests = digest_tree(&into)?;
+        let mut digests = digest_tree(&into)?;
+        // Versions of Mathlib have most files in common.
+        for (path, digest) in &digests {
+            self.objects.share(&into.join(path), digest)?;
+        }
+        digests.retain(|path, _| is_compiled(path));
         fs::write(tmp.join("digests.json"), serde_json::to_vec(&digests)?)?;
         fs::rename(&into, tmp.join("packages"))?;
         remove_tree(&project)?;
@@ -391,7 +398,10 @@ fn digest_tree(root: &Path) -> Result<BTreeMap<String, String>> {
             let e = e?;
             if e.file_type()?.is_dir() {
                 todo.push(e.path());
-            } else if e.file_name().to_str().is_some_and(is_compiled) {
+            } else if e.file_type()?.is_file()
+                && e.path().to_string_lossy().contains("/.lake/build/")
+                && e.metadata()?.len() > 1024
+            {
                 files.push(e.path());
             }
         }

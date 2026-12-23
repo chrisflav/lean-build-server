@@ -4,6 +4,7 @@ use crate::compile::{Cmd, Compiler};
 use crate::config::Config;
 use crate::deps::{self, Deps};
 use crate::net::{Listener, Stream, PING};
+use crate::objects::Objects;
 use crate::sandbox::{Bwrap, Sight, View, SOCKET, STATE, TOOLCHAIN};
 use crate::wire::{self, Entry, Hello, Kind, Source, Tree};
 use crate::workspace::{self, Active, Blobs, Workspace};
@@ -12,7 +13,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -36,19 +36,18 @@ pub fn serve(path: &str) -> Result<()> {
     let (config, token) = Config::load(path)?;
     let config = Arc::new(config);
     let data = &config.data_dir;
-    for sub in ["run", "blobs", "objects", "results", "private", "workspaces", "sources", "bases", "toolchains"] {
+    for sub in ["run", "blobs", "results", "workspaces", "sources", "bases", "toolchains"] {
         fs::create_dir_all(data.join(sub)).with_context(|| data.join(sub).display().to_string())?;
     }
     let _lock = lock(&data.join("lock"))?;
     // Left by an earlier run.
-    for sub in ["run", "private"] {
-        deps::remove_tree(&data.join(sub))?;
-        fs::create_dir_all(data.join(sub))?;
-    }
+    deps::remove_tree(&data.join("run"))?;
+    fs::create_dir_all(data.join("run"))?;
+    let objects = Arc::new(Objects::new(data)?);
     let server = Arc::new(Server {
         token,
-        compiler: Arc::new(Compiler::new(config.clone())),
-        deps: Deps::new(config.clone()),
+        compiler: Arc::new(Compiler::new(config.clone(), objects.clone())),
+        deps: Deps::new(config.clone(), objects),
         blobs: Blobs { dir: data.join("blobs") },
         workspaces: Mutex::default(),
         headers: Mutex::default(),
@@ -220,6 +219,7 @@ impl Server {
                 host: workspace.project(),
                 tmp: scratch.0.join("tmp"),
                 toolchain: toolchain.dir.clone(),
+                objects: self.compiler.objects.dir().to_path_buf(),
                 packages: mounted,
                 extra: BTreeMap::new(),
             };
@@ -247,9 +247,13 @@ impl Server {
                 base,
                 toolchain: toolchain.clone(),
                 over: AtomicBool::new(false),
+                done_with: Mutex::default(),
             });
             let code = self.execute(stream, writer, &hello, &cmd, &scratch.0, network);
             cmd.over.store(true, Ordering::SeqCst);
+            if let Err(e) = self.compiler.tidy(&cmd) {
+                eprintln!("{}: tidying up: {e:#}", workspace.id);
+            }
             match code? {
                 Some(code) => code,
                 None => return Ok(()),
@@ -489,19 +493,7 @@ impl Server {
                 deps::remove_tree(&s)?;
             }
         }
-        for o in list(data.join("objects")).into_iter().flat_map(list) {
-            // No result has it any more, and since a day nobody took it as an input.
-            let unused = fs::metadata(&o).is_ok_and(|m| {
-                let day = SystemTime::now() - Duration::from_secs(86_400);
-                m.nlink() == 1
-                    && m.ctime() < day.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
-            });
-            if unused {
-                let _ = fs::remove_file(o);
-            }
-        }
-        let results = list(data.join("results")).into_iter().flat_map(list).collect();
-        shrink(results, "outcome.json", self.config.results_gb << 30)?;
+        self.compiler.clean()?;
         let states = list(data.join("workspaces")).into_iter().flat_map(|w| list(w.join("state"))).collect();
         shrink(states, "imports", self.config.snapshots_gb << 30)
     }

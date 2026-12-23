@@ -74,6 +74,11 @@ impl Workspace {
         self.dir.join("project")
     }
 
+    /// Whether no more than one command runs here. Commands start with the lock held.
+    pub fn alone(&self) -> bool {
+        self.active.load(Ordering::SeqCst) <= 1
+    }
+
     pub fn states(&self) -> MutexGuard<'_, ()> {
         self.states.lock().unwrap_or_else(|e| e.into_inner())
     }

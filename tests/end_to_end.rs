@@ -30,8 +30,7 @@ impl Server {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let dir = PathBuf::from(format!("{}/{}-{n}", env!("CARGO_TARGET_TMPDIR"), std::process::id()));
-        let _ = Command::new("chmod").args(["-R", "u+w"]).arg(&dir).stderr(Stdio::null()).status();
-        let _ = fs::remove_dir_all(&dir);
+        remove(&dir);
         fs::create_dir_all(dir.join("bin")).unwrap();
         for tool in ["lake", "lean"] {
             fs::copy(PROGRAM, dir.join("bin").join(tool)).unwrap();
@@ -80,7 +79,7 @@ impl Server {
         let config = "name = \"t\"\ndefaultTargets = [\"T\", \"app\"]\n[[lean_lib]]\nname = \"T\"\n\
                       [[lean_exe]]\nname = \"app\"\nroot = \"Main\"\n";
         fs::write(dir.join("lakefile.toml"), config).unwrap();
-        let pod = Pod { server: self, dir };
+        let pod = Pod { server: self, dir, root: ROOT };
         pod.write("T/A.lean", "def a := 1\n");
         pod.write("T/B.lean", "import T.A\ntheorem ab : a = 1 := rfl\n#check ab\n");
         pod.write("T/C.lean", "import T.B\ndef c := a + 1\ntheorem s : c = 2 := by sorry\n");
@@ -106,13 +105,18 @@ impl Server {
     }
 }
 
+/// Deletes a tree with directories that cannot be listed or written.
+fn remove(dir: &Path) {
+    let script = "find \"$0\" -type d ! -perm -700 -exec chmod u+rwx {} +; rm -rf \"$0\"";
+    let _ = Command::new("sh").args(["-c", script]).arg(dir).stderr(Stdio::null()).status();
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
         if !std::thread::panicking() {
-            let _ = Command::new("chmod").args(["-R", "u+w"]).arg(&self.dir).status();
-            let _ = fs::remove_dir_all(&self.dir);
+            remove(&self.dir);
         }
     }
 }
@@ -120,15 +124,16 @@ impl Drop for Server {
 struct Pod<'a> {
     server: &'a Server,
     dir: PathBuf,
+    root: &'static str,
 }
 
 /// A system without Lean, with the project at its usual place.
-fn sandbox(dir: &Path) -> Command {
+fn sandbox(dir: &Path, root: &str) -> Command {
     let mut c = Command::new("bwrap");
     c.args(["--die-with-parent", "--unshare-pid", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--clearenv"]);
     c.args(["--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--symlink", "usr/bin", "/bin"]);
     c.args(["--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--setenv", "HOME", "/tmp"]);
-    c.arg("--bind").arg(dir).arg(ROOT).args(["--chdir", ROOT]).stdin(Stdio::null());
+    c.arg("--bind").arg(dir).arg(root).args(["--chdir", root]).stdin(Stdio::null());
     c
 }
 
@@ -138,7 +143,7 @@ impl Pod<'_> {
     }
 
     fn command(&self, script: &str) -> Command {
-        let mut c = sandbox(&self.dir);
+        let mut c = sandbox(&self.dir, self.root);
         c.arg("--ro-bind").arg(self.server.dir.join("bin")).arg("/opt/thin");
         if let Some(socket) = self.server.address.strip_prefix("unix:") {
             c.args(["--bind", socket, "/run/server"]).args(["--setenv", "LBS_ADDRESS", "unix:/run/server"]);
@@ -168,7 +173,7 @@ impl Pod<'_> {
             .status()
             .unwrap()
             .success());
-        let mut c = sandbox(&copy);
+        let mut c = sandbox(&copy, self.root);
         let real = toolchains().join(toolchain().replace('/', "--").replace(':', "---"));
         c.arg("--ro-bind").arg(fs::canonicalize(real).unwrap()).arg("/lean/toolchain");
         c.args(["--setenv", "PATH", "/lean/toolchain/bin:/usr/bin", "bash", "-c", script]);
@@ -273,7 +278,7 @@ fn nothing_is_compiled_twice() {
     fs::write(server.dir.join("log"), "").unwrap();
     server.child = Server::spawn(&server.dir);
     server.wait();
-    let c = Pod { server: &server, dir: server.dir.join("c") };
+    let c = Pod { server: &server, dir: server.dir.join("c"), root: ROOT };
     assert_eq!(c.run("lake build T").0, 0);
     assert_eq!(server.count("compiled"), 0);
 }
@@ -428,9 +433,50 @@ fn a_command_cannot_change_shared_results() {
     let (a, b) = (server.pod("a"), server.pod("b"));
     let olean = ".lake/build/lib/lean/T/A.olean";
     let script = format!("lake build T.A && lake env sh -c 'chmod u+w {olean}; echo broken > {olean}'");
+    assert_ne!(a.run(&script).0, 0, "the store is read-only");
+    // It can put something of its own there.
+    let script = format!("lake env sh -c 'rm {olean}; echo broken > {olean}'");
     assert_eq!(a.run(&script).0, 0);
     let (code, text) = b.run("lake build T.B");
     assert_eq!(code, 0, "{text}");
+}
+
+#[test]
+fn every_build_file_is_stored_once() {
+    let server = Server::start(false);
+    let a = server.pod("a");
+    let b = Pod { root: "/var/lib/work/b-slot1", ..server.pod("b") };
+    let error = "import T.B\ntheorem wrong : a = 2 := rfl\n";
+    for pod in [&a, &b] {
+        assert_eq!(pod.run("lake build").0, 0);
+        // At the other place, messages and paths still are those of stock Lake.
+        pod.write("T/C.lean", error);
+        for script in ["lake build T.C", "lake env lean T/C.lean", "lake env printenv LEAN_PATH"] {
+            let (ours, stock) = (pod.run(script), pod.stock(script));
+            let lines = |t: &str| {
+                normal(t)
+                    .into_iter()
+                    .filter(|l| !l.contains("Built T.") && !l.contains("Replayed T."))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!((ours.0, lines(&ours.1)), (stock.0, lines(&stock.1)), "{script}");
+        }
+    }
+    // `A`, `B`, `C`, `T`, `Main` and the wrong `C`, and that file checked twice.
+    assert_eq!(server.count("compiled"), 6 + 2);
+    let data = fs::read_dir(&server.dir)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("data"))
+        .unwrap();
+    let find = |args: &str| {
+        let out = Command::new("sh").arg("-c").arg(format!("find {} {args}", data.path().display())).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let own = "-path '*/workspaces/*/.lake/build/*' -type f ! -name '*.hash'";
+    assert_eq!(find(&format!("{own} \\( -name '*.olean*' -o -name '*.ilean' -o -name '*.c' -o -size +1000k \\)")), "");
+    let setups = find(&format!("{own} -name '*.setup.json'"));
+    assert!(setups.lines().all(|l| l.contains("/T/C.setup.json")), "{setups}");
 }
 
 #[test]
@@ -440,7 +486,7 @@ fn a_copied_checkout_is_another_one() {
     assert_eq!(a.run("lake build T.A").0, 0);
     let copy = server.dir.join("copy");
     assert!(Command::new("cp").arg("-a").args([&a.dir, &copy]).status().unwrap().success());
-    let b = Pod { server: &server, dir: copy };
+    let b = Pod { server: &server, dir: copy, root: ROOT };
     let text = |n: &str| format!("import T.A\n#eval (IO.sleep 3000 : IO Unit)\n#eval \"{n}\"\n");
     a.write("T/B.lean", "import T.A\n#eval (IO.sleep 2000 : IO Unit)\n");
     b.write("T/B.lean", "import T.A\n#eval (IO.sleep 2000 : IO Unit)\n");

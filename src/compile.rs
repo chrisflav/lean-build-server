@@ -3,14 +3,15 @@
 
 use crate::config::Config;
 use crate::deps::{self, Base, Digest, Toolchain};
+use crate::objects::Objects;
 use crate::safefs;
-use crate::sandbox::{Bwrap, Place, Sight, View, LIBRARIES, OUT, STATE, TOOLCHAIN};
+use crate::sandbox::{Bwrap, Place, Sight, View, LIBRARIES, OUT, PROJECT, STATE, TOOLCHAIN};
 use crate::sched::{Class, Permit, Request, Scheduler};
 use crate::wire::{self, ExecReply, Kind, ToolCall};
 use crate::workspace::Workspace;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -30,6 +31,8 @@ pub struct Cmd {
     pub toolchain: Arc<Toolchain>,
     pub weights: HashMap<String, f64>,
     pub over: AtomicBool,
+    /// Setup files of compiles that went well, which nobody needs any more.
+    pub done_with: Mutex<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -46,6 +49,7 @@ pub struct Counters {
 pub struct Compiler {
     pub config: Arc<Config>,
     pub scheduler: Arc<Scheduler>,
+    pub objects: Arc<Objects>,
     pub counters: Counters,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
     files: Mutex<HashMap<FileId, Digest>>,
@@ -72,21 +76,8 @@ struct Outcome {
     stdout: String,
     stderr: String,
     seconds: f64,
-    /// Output files: tag, name in the directory of the tag, digest.
+    /// Output files: tag, name in the directory of the tag, digest of the content.
     files: Vec<(String, String, String)>,
-    #[serde(skip)]
-    dir: PathBuf,
-    /// Not in the store: deleted with this value.
-    #[serde(skip)]
-    private: bool,
-}
-
-impl Drop for Outcome {
-    fn drop(&mut self) {
-        if self.private {
-            let _ = deps::remove_tree(&self.dir);
-        }
-    }
 }
 
 /// A module compile as Lake asks for it.
@@ -132,12 +123,13 @@ fn reads_files(text: &str) -> bool {
 }
 
 impl Compiler {
-    pub fn new(config: Arc<Config>) -> Compiler {
+    pub fn new(config: Arc<Config>, objects: Arc<Objects>) -> Compiler {
         let history = config.data_dir.join("history.json");
         let scheduler = Scheduler::new(config.cores, config.memory_mb, config.default_job_memory_mb, history);
         Compiler {
             config,
             scheduler,
+            objects,
             counters: Counters::default(),
             jobs: Mutex::default(),
             files: Mutex::default(),
@@ -170,11 +162,16 @@ impl Compiler {
         if call.tool == "lean" {
             if let Some(plan) = self.plan(cmd, call)? {
                 let gone = || cmd.over.load(Ordering::SeqCst) || hung_up(stream);
+                let setup = plan.setup.0.clone();
                 let outcome = self.compile(cmd, plan, &gone)?;
                 let Some((outcome, outputs)) = outcome else { return Ok(()) };
                 self.install(cmd, &outcome, &outputs)?;
-                wire::send(stream, Kind::Stdout, outcome.stdout.as_bytes())?;
-                wire::send(stream, Kind::Stderr, outcome.stderr.as_bytes())?;
+                if outcome.code == 0 {
+                    cmd.done_with.lock().unwrap().push(setup);
+                }
+                let here = |text: &str| moved(text, PROJECT, &cmd.view.root);
+                wire::send(stream, Kind::Stdout, here(&outcome.stdout).as_bytes())?;
+                wire::send(stream, Kind::Stderr, here(&outcome.stderr).as_bytes())?;
                 return wire::send(stream, Kind::Exit, &outcome.code.to_be_bytes());
             }
         }
@@ -183,6 +180,7 @@ impl Compiler {
 
     /// Lets the stand-in run the tool in the command's own sandbox, once it is its turn.
     fn run_in_place(self: &Arc<Self>, stream: &mut UnixStream, cmd: &Arc<Cmd>, call: &ToolCall) -> Result<()> {
+        self.unlink_outputs(cmd, call)?;
         let check = self.check(cmd, call);
         let source = call.args.iter().find(|a| a.ends_with(".lean")).cloned().unwrap_or_else(|| call.tool.clone());
         let name = format!("check:{source}");
@@ -238,6 +236,22 @@ impl Compiler {
         if let Some(plan) = check {
             if !cmd.over.load(Ordering::SeqCst) {
                 self.save_later(cmd, plan, seconds, resumed);
+            }
+        }
+        Ok(())
+    }
+
+    /// The tool writes its outputs itself, which it cannot do through links into the store.
+    fn unlink_outputs(&self, cmd: &Cmd, call: &ToolCall) -> Result<()> {
+        for (i, arg) in call.args.iter().enumerate() {
+            let output = i > 0 && OUTPUTS.iter().any(|(flag, _)| *flag == call.args[i - 1]);
+            let Some(Place::Open(root, rel)) = cmd.view.place(&absolute(&call.cwd, arg)) else { continue };
+            let Some(digest) = fs::read_link(root.join(&rel)).ok().and_then(|t| Objects::linked(&t)) else { continue };
+            if output {
+                safefs::remove(&root, &rel)?;
+            } else if call.tool == "leanir" {
+                // Its arguments do not say which of the files it writes.
+                safefs::write(&root, &rel, &fs::read(self.objects.path(&digest))?, false)?;
             }
         }
         Ok(())
@@ -343,19 +357,21 @@ impl Compiler {
             h.update(&(bytes.len() as u64).to_le_bytes());
             h.update(bytes);
         };
-        put(b"compile 2");
+        // The place of the checkout is no input: it is compiled at `PROJECT`.
+        let neutral = |text: &str| moved(text, &cmd.view.root, PROJECT);
+        put(b"compile 3");
         put(cmd.toolchain.id.as_bytes());
-        put(call.cwd.as_bytes());
+        put(neutral(&call.cwd).as_bytes());
         for a in &args {
-            put(a.as_bytes());
+            put(neutral(a).as_bytes());
         }
         for (k, v) in call.env.iter().filter(|(k, _)| *k != "LEAN_NUM_THREADS") {
             put(k.as_bytes());
-            put(v.as_bytes());
+            put(neutral(v).as_bytes());
         }
         put(&text);
         // The setup names every file the compile loads: imports, plugins, libraries.
-        put(serde_json::to_string(&setup)?.as_bytes());
+        put(neutral(&serde_json::to_string(&setup)?).as_bytes());
         let mut files = vec![];
         paths(&setup, &mut files);
         let mut inputs = BTreeMap::new();
@@ -406,6 +422,9 @@ impl Compiler {
                 return Some(*d);
             }
         }
+        if let Place::Open(root, rel) = &place {
+            return self.object(root, rel);
+        }
         let path = place.path();
         let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
         let id = file_id(&meta);
@@ -420,36 +439,27 @@ impl Compiler {
     /// Keeps the content a project's file has now under its digest. Compiles read this and not the
     /// project's file, which another command in the same checkout may replace at any time.
     fn object(&self, root: &Path, rel: &str) -> Option<Digest> {
+        if let Some(digest) = fs::read_link(root.join(rel)).ok().and_then(|t| Objects::linked(&t)) {
+            return self
+                .objects
+                .need([digest.as_str()])
+                .then(|| blake3::Hash::from_hex(&digest).ok())?
+                .map(|h| *h.as_bytes());
+        }
         let id = file_id(&fs::symlink_metadata(root.join(rel)).ok().filter(|m| m.is_file())?);
         if let Some(d) = self.files.lock().unwrap().get(&id).copied() {
-            if self.object_path(&hex(&d)).is_file() {
+            if self.objects.need([hex(&d).as_str()]) {
                 return Some(d);
             }
         }
         let data = safefs::read(root, rel).ok()?;
-        let digest = *blake3::hash(&data).as_bytes();
-        let path = self.object_path(&hex(&digest));
-        if !path.is_file() {
-            let tmp = self.config.data_dir.join("run").join(format!("object-{}", self.number()));
-            fs::write(&tmp, &data).ok()?;
-            self.keep(&tmp, &path).ok()?;
-        }
+        let digest = *blake3::Hash::from_hex(self.objects.put(&data).ok()?).ok()?.as_bytes();
         // The digest is of what was read, which need not be what `id` stood for.
         let now = fs::symlink_metadata(root.join(rel)).ok()?;
         if file_id(&now) == id {
             self.remember(id, digest);
         }
         Some(digest)
-    }
-
-    fn keep(&self, file: &Path, object: &Path) -> Result<()> {
-        fs::set_permissions(file, fs::Permissions::from_mode(0o444))?;
-        fs::create_dir_all(object.parent().unwrap())?;
-        Ok(fs::rename(file, object)?)
-    }
-
-    fn object_path(&self, digest: &str) -> PathBuf {
-        self.config.data_dir.join("objects").join(&digest[..2]).join(&digest[2..])
     }
 
     fn number(&self) -> u64 {
@@ -471,9 +481,13 @@ impl Compiler {
     fn stored(&self, key: &str) -> Option<Arc<Outcome>> {
         let dir = self.result_dir(key);
         let meta = dir.join("outcome.json");
-        let mut outcome: Outcome = serde_json::from_slice(&fs::read(&meta).ok()?).ok()?;
+        let outcome: Outcome = serde_json::from_slice(&fs::read(&meta).ok()?).ok()?;
+        if !self.objects.need(outcome.files.iter().map(|f| f.2.as_str())) {
+            return None;
+        }
         deps::touch(&meta);
-        outcome.dir = dir;
+        // Results that were of use a second time are kept longer.
+        let _ = fs::write(dir.join("reused"), "");
         Some(Arc::new(outcome))
     }
 
@@ -605,8 +619,6 @@ impl Compiler {
                     stderr: format!("{}lean was killed, probably because it used too much memory\n", ran.stderr),
                     seconds: ran.seconds,
                     files: vec![],
-                    dir: PathBuf::new(),
-                    private: false,
                 })));
             };
             let missing = |s: &str| s.to_lowercase().contains("no such file or directory");
@@ -635,14 +647,14 @@ impl Compiler {
         for (rel, digest) in &plan.inputs {
             let path = to.join(rel);
             fs::create_dir_all(path.parent().unwrap())?;
-            let object = self.object_path(digest);
+            let object = self.objects.path(digest);
             if fs::hard_link(&object, &path).is_err() {
                 fs::copy(&object, &path).with_context(|| format!("the stored copy of {rel}"))?;
             }
         }
         let setup = to.join(&plan.setup.0);
         fs::create_dir_all(setup.parent().unwrap())?;
-        fs::write(setup, &plan.setup.1)?;
+        fs::write(setup, moved(&String::from_utf8_lossy(&plan.setup.1), &cmd.view.root, PROJECT))?;
         // Places to mount on.
         for name in cmd.view.packages.keys() {
             fs::create_dir_all(to.join(".lake/packages").join(name))?;
@@ -681,21 +693,25 @@ impl Compiler {
         if plan.sight == Sight::Declared {
             view.host = scratch.0.join("frozen");
             self.freeze(cmd, plan, &view.host)?;
+            view.root = PROJECT.to_string();
         }
-        b.view(&view, plan.sight, Some((&plan.source, &copy)));
+        let inside = |text: &str| moved(text, &cmd.view.root, &view.root);
+        b.view(&view, plan.sight, Some((&inside(&plan.source), &copy)));
         b.bind(true, &out, OUT);
         fs::create_dir_all(scratch.0.join("state"))?;
         b.bind(state.is_none(), &scratch.0.join("state"), STATE);
         for (k, v) in &plan.env {
-            b.env(k, v);
+            b.env(k, &inside(v));
         }
         b.env("LD_LIBRARY_PATH", LIBRARIES);
         b.env("LEAN_NUM_THREADS", &permit.threads.to_string());
-        let mut args = plan.args.clone();
+        let mut args: Vec<String> = plan.args.iter().map(|a| inside(a)).collect();
         args.extend(state);
         let started = Instant::now();
-        let mut child =
-            b.command(&plan.cwd, &format!("{TOOLCHAIN}/bin/lean"), &args).spawn().context("cannot run bwrap")?;
+        let mut child = b
+            .command(&inside(&plan.cwd), &format!("{TOOLCHAIN}/bin/lean"), &args)
+            .spawn()
+            .context("cannot run bwrap")?;
         permit.watch(child.id());
         let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let (o, e) = std::thread::scope(|s| {
@@ -729,48 +745,28 @@ impl Compiler {
 
     fn store(&self, key: &str, code: i32, ran: &Ran, scratch: &Scratch, share: bool) -> Result<Arc<Outcome>> {
         let mut files = vec![];
-        let out = scratch.0.join("out");
         for (_, tag) in OUTPUTS {
-            for f in fs::read_dir(out.join(tag))?.flatten() {
+            for f in fs::read_dir(scratch.0.join("out").join(tag))?.flatten() {
                 if f.file_type()?.is_file() {
                     let digest = blake3::hash(&fs::read(f.path())?).to_hex().to_string();
-                    fs::set_permissions(f.path(), fs::Permissions::from_mode(0o444))?;
-                    let object = self.object_path(&digest);
-                    if share && !object.exists() {
-                        fs::create_dir_all(object.parent().unwrap())?;
-                        let _ = fs::hard_link(f.path(), object);
-                    }
+                    self.objects.take(&f.path(), &digest)?;
                     files.push((tag.to_string(), f.file_name().to_string_lossy().into_owned(), digest));
                 }
             }
         }
-        let mut outcome = Outcome {
-            code,
-            stdout: ran.stdout.clone(),
-            stderr: ran.stderr.clone(),
-            seconds: ran.seconds,
-            files,
-            dir: PathBuf::new(),
-            private: !share,
-        };
-        fs::write(out.join("outcome.json"), serde_json::to_vec(&outcome)?)?;
-        let dir = if share {
-            self.result_dir(key)
-        } else {
-            self.config.data_dir.join("private").join(format!("{}-{}", &key[..16], self.number()))
-        };
-        fs::create_dir_all(dir.parent().unwrap())?;
-        if fs::rename(&out, &dir).is_err() && !dir.join("outcome.json").exists() {
-            // Left by an interrupted write.
-            deps::remove_tree(&dir)?;
-            fs::rename(&out, &dir)?;
+        let (stdout, stderr) = (ran.stdout.clone(), ran.stderr.clone());
+        let outcome = Outcome { code, stdout, stderr, seconds: ran.seconds, files };
+        if share {
+            let dir = self.result_dir(key);
+            fs::create_dir_all(&dir)?;
+            let tmp = scratch.0.join("outcome.json");
+            fs::write(&tmp, serde_json::to_vec(&outcome)?)?;
+            fs::rename(tmp, dir.join("outcome.json"))?;
         }
-        outcome.dir = dir;
         Ok(Arc::new(outcome))
     }
 
-    /// Copies the outputs into the project. Not links: a command may do anything to the project's
-    /// files, and the stored ones are everybody's.
+    /// Links the outputs into the project.
     fn install(&self, cmd: &Cmd, outcome: &Outcome, outputs: &[(&'static str, String)]) -> Result<()> {
         let _nobody_loads = cmd.workspace.replacing();
         for (tag, to) in outputs {
@@ -779,13 +775,73 @@ impl Compiler {
                 let to = format!("{parent}/{name}");
                 match cmd.view.place(&to) {
                     Some(Place::Open(root, rel)) => {
-                        let data = fs::read(outcome.dir.join(tag).join(name))?;
-                        let meta = safefs::write(&root, &rel, &data, false).with_context(|| format!("writing {to}"))?;
-                        self.remember(file_id(&meta), *blake3::Hash::from_hex(digest)?.as_bytes());
+                        safefs::link(&root, &rel, &Objects::target(digest)).with_context(|| format!("writing {to}"))?
                     }
                     _ => bail!("cannot write {to}: this package is finished and shared"),
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// After a command, if no other runs in this checkout: drops Lake's setup files, which are
+    /// large and written anew for each compile, and moves programs to the store.
+    pub fn tidy(&self, cmd: &Cmd) -> Result<()> {
+        let state = cmd.workspace.lock();
+        if !cmd.workspace.alone() {
+            return Ok(());
+        }
+        let root = &cmd.view.host;
+        for setup in cmd.done_with.lock().unwrap().drain(..) {
+            safefs::remove(root, &setup)?;
+        }
+        for name in safefs::list(root, ".lake/build/bin") {
+            let rel = format!(".lake/build/bin/{name}");
+            let Ok(meta) = fs::symlink_metadata(root.join(&rel)) else { continue };
+            if meta.is_file() && meta.len() > 1 << 20 && meta.mode() & 0o100 != 0 {
+                let digest = self.objects.put(&safefs::read(root, &rel)?)?;
+                fs::set_permissions(self.objects.path(&digest), fs::Permissions::from_mode(0o555))?;
+                safefs::link(root, &rel, &Objects::target(&digest))?;
+            }
+        }
+        drop(state);
+        Ok(())
+    }
+
+    /// Forgets the least recently used results beyond the limit, and those nobody used a second
+    /// time within two days, such as the ones of every intermediate edit. Then deletes the files
+    /// that neither a result nor a checkout needs.
+    pub fn clean(&self) -> Result<()> {
+        let list = |p: &Path| fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+        let data = &self.config.data_dir;
+        let mut used = HashSet::new();
+        for w in list(&data.join("workspaces")) {
+            crate::objects::links(&w.join("project/.lake"), &mut used);
+        }
+        let mut results = vec![];
+        for dir in list(&data.join("results")).iter().flat_map(|d| list(d)) {
+            let meta = dir.join("outcome.json");
+            let Ok(time) = fs::metadata(&meta).and_then(|m| m.modified()) else { continue };
+            let Ok(outcome) = serde_json::from_slice::<Outcome>(&fs::read(&meta)?) else { continue };
+            results.push((time, dir, outcome));
+        }
+        results.sort_by_key(|r| std::cmp::Reverse(r.0));
+        let mut total = 0;
+        for (time, dir, outcome) in results {
+            let current = !outcome.files.is_empty() && outcome.files.iter().all(|f| used.contains(&f.2));
+            let old = time.elapsed().is_ok_and(|age| age > Duration::from_secs(2 * 86_400));
+            let new =
+                outcome.files.iter().filter(|f| !used.contains(&f.2)).map(|f| self.objects.size(&f.2)).sum::<u64>();
+            if (old && !current && !dir.join("reused").exists()) || total + new > self.config.results_gb << 30 {
+                deps::remove_tree(&dir)?;
+                continue;
+            }
+            total += new;
+            used.extend(outcome.files.into_iter().map(|f| f.2));
+        }
+        let freed = self.objects.sweep(&used, Duration::from_secs(86_400))?;
+        if freed > 0 {
+            eprintln!("deleted {} MB of build files nobody needs", freed >> 20);
         }
         Ok(())
     }
@@ -834,6 +890,7 @@ impl Compiler {
         let mut h = blake3::Hasher::new();
         let mut latest = SystemTime::UNIX_EPOCH;
         for f in files.into_iter().filter(|f| !f.starts_with(TOOLCHAIN)) {
+            let f = &*moved(f, PROJECT, &cmd.view.root);
             h.update(f.as_bytes());
             let place = cmd.view.place(f)?;
             if let (Some(inputs), Place::Open(_, rel)) = (inputs, &place) {
@@ -842,7 +899,8 @@ impl Compiler {
             }
             h.update(hex(&self.digest(cmd, f)?).as_bytes());
             if let Place::Open(root, rel) = place {
-                let m = fs::metadata(root.join(rel)).ok()?;
+                // Of the link itself, if it is one: that is what gets replaced.
+                let m = fs::symlink_metadata(root.join(rel)).ok()?;
                 let changed = SystemTime::UNIX_EPOCH + Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32);
                 latest = latest.max(changed);
             }
@@ -986,6 +1044,22 @@ fn inputs_of(plan: &Plan) -> Option<&BTreeMap<String, String>> {
     (plan.sight == Sight::Declared).then_some(&plan.inputs)
 }
 
+/// The text with paths below `from` changed to paths below `to`.
+fn moved(text: &str, from: &str, to: &str) -> String {
+    let part = |c: char| c.is_alphanumeric() || "._-/".contains(c);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(from) {
+        let (before, after) = (&rest[..at], &rest[at + from.len()..]);
+        let whole = !before.chars().next_back().or(out.chars().next_back()).is_some_and(part)
+            && !after.chars().next().is_some_and(|c| c != '/' && part(c));
+        out.push_str(before);
+        out.push_str(if whole { to } else { from });
+        rest = after;
+    }
+    out + rest
+}
+
 fn hex(digest: &Digest) -> String {
     blake3::Hash::from(*digest).to_hex().to_string()
 }
@@ -1057,6 +1131,12 @@ mod tests {
         assert!(reads_files("def x := include_str \"a.txt\""));
         assert!(reads_files("#eval IO.FS.readFile \"a\""));
         assert!(!reads_files("def main : IO Unit := IO.println \"hi\"\n#eval 1 + 1"));
+    }
+
+    #[test]
+    fn paths_move_only_as_a_whole() {
+        assert_eq!(moved("/a/b.lean:1 '/a' /a:/a/c", "/a", "/lean/p"), "/lean/p/b.lean:1 '/lean/p' /lean/p:/lean/p/c");
+        assert_eq!(moved("/x/a/b /ab /a-b", "/a", "/p"), "/x/a/b /ab /a-b");
     }
 
     #[test]

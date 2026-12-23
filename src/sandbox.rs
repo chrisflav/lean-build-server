@@ -14,6 +14,10 @@ pub const REAL: &str = ".real";
 /// Saved states name Lean's libraries by the path they were loaded from, so every run has to load
 /// them from the same one. This is what `lake env` sets.
 pub const LIBRARIES: &str = "/lean/toolchain/lib/lean:/lean/toolchain/lib";
+/// The store of build files, which the links in a checkout point to.
+pub const OBJECTS: &str = "/lean/objects";
+/// Where modules are compiled, wherever the checkout is, so that its place does not matter.
+pub const PROJECT: &str = "/lean/project";
 /// The socket on which the stand-in reaches the server.
 pub const SOCKET: &str = "/lean/server.sock";
 /// Where a compile leaves its outputs, and where saved elaboration states are.
@@ -29,6 +33,7 @@ pub struct View {
     pub host: PathBuf,
     pub tmp: PathBuf,
     pub toolchain: PathBuf,
+    pub objects: PathBuf,
     /// Finished dependencies, mounted read-only: name and directory outside.
     pub packages: BTreeMap<String, PathBuf>,
     /// Single files elsewhere that the command named.
@@ -159,6 +164,9 @@ impl Bwrap {
     pub fn view(&mut self, view: &View, sight: Sight, source: Option<(&str, &Path)>) -> &mut Self {
         self.bind(true, &view.tmp, "/tmp");
         self.bind(false, &view.toolchain, TOOLCHAIN);
+        if sight != Sight::Declared {
+            self.bind(false, &view.objects, OBJECTS);
+        }
         for (inside, outside) in &view.extra {
             self.bind(sight == Sight::Command, outside, inside);
         }

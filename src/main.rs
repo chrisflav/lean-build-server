@@ -9,6 +9,7 @@ mod compile;
 mod config;
 mod deps;
 mod net;
+mod objects;
 mod safefs;
 mod sandbox;
 mod sched;

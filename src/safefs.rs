@@ -104,6 +104,13 @@ pub fn link(root: &Path, rel: &str, target: &str) -> Result<()> {
     rename(&dir, &tmp, name)
 }
 
+/// The names in a directory. Empty if it does not exist.
+pub fn list(root: &Path, rel: &str) -> Vec<String> {
+    let Ok((dir, _)) = parent(root, &format!("{rel}/x"), false) else { return vec![] };
+    let names = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).into_iter().flatten().flatten();
+    names.filter_map(|e| e.file_name().into_string().ok()).collect()
+}
+
 pub fn remove(root: &Path, rel: &str) -> Result<()> {
     let (dir, name) = match parent(root, rel, false) {
         Ok(found) => found,
