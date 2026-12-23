@@ -119,7 +119,7 @@ pub fn run(tool: &str, mut args: Vec<String>) -> Result<i32> {
     let root = root.unwrap_or_else(|| cwd.clone());
 
     let mut index = Index::load(&root, projectless);
-    let tree = if projectless { Tree::new() } else { index.scan(&root)? };
+    let mut tree = if projectless { Tree::new() } else { index.scan(&root)? };
     if toolchain.is_none() {
         toolchain = fs::read_to_string(root.join("lean-toolchain")).ok().map(|t| t.trim().to_string());
     }
@@ -140,9 +140,22 @@ pub fn run(tool: &str, mut args: Vec<String>) -> Result<i32> {
         .filter(|(k, _)| !matches!(k.as_str(), "LEAN_SYSROOT" | "LAKE_HOME" | "LAKE" | "LEAN" | "LEAN_PATH"))
         .collect();
 
-    let mut stream = connect(&s)?;
-    wire::send_json(&mut stream, Kind::Hello, &h)?;
-    drop(h);
+    for _ in 0..3 {
+        if let Some(code) = attempt(&s, &h, &root, &tree)? {
+            index.save(&root);
+            return Ok(code);
+        }
+        // The project was edited while it was sent.
+        tree = index.scan(&root)?;
+        h.tree = wire::tree_digest(&tree);
+    }
+    bail!("the files of this project keep changing while they are sent")
+}
+
+/// Runs the command once. `None` if a file changed before the server had it.
+fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree) -> Result<Option<i32>> {
+    let mut stream = connect(s)?;
+    wire::send_json(&mut stream, Kind::Hello, h)?;
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
     {
         let writer = writer.clone();
@@ -159,28 +172,28 @@ pub fn run(tool: &str, mut args: Vec<String>) -> Result<i32> {
         let (kind, data) = wire::recv(&mut stream).context(lost)?;
         match kind {
             Kind::Ping => continue,
+            Kind::Fail if data == wire::CHANGED.as_bytes() => return Ok(None),
             Kind::Fail => bail!("{}", String::from_utf8_lossy(&data)),
             Kind::TreeKnown => {}
             Kind::NeedManifest => {
-                wire::send_json(&mut *writer.lock().unwrap(), Kind::Manifest, &tree)?;
+                wire::send_json(&mut *writer.lock().unwrap(), Kind::Manifest, tree)?;
                 continue;
             }
-            Kind::NeedBlobs => send_blobs(&writer, &root, &tree, wire::from_json(&data)?)?,
+            Kind::NeedBlobs => send_blobs(&writer, root, tree, wire::from_json(&data)?)?,
             Kind::Stdout => {
                 let mut out = std::io::stdout().lock();
                 if out.write_all(&data).and_then(|_| out.flush()).is_err() {
                     // The reader went away, as in `lake build | head`.
-                    return Ok(141);
+                    return Ok(Some(141));
                 }
             }
             Kind::Stderr => {
                 let _ = std::io::stderr().write_all(&data);
             }
-            Kind::File => apply(&root, &tree, wire::from_json(&data)?)?,
-            Kind::Source => store_source(&root, wire::from_json(&data)?)?,
+            Kind::File => apply(root, tree, wire::from_json(&data)?)?,
+            Kind::Source => store_source(root, wire::from_json(&data)?)?,
             Kind::Exit => {
-                index.save(&root);
-                return Ok(i32::from_be_bytes(data[..4].try_into()?));
+                return Ok(Some(i32::from_be_bytes(data[..4].try_into()?)));
             }
             _ => bail!("unexpected {kind:?} from the server"),
         }
@@ -349,10 +362,10 @@ impl Index {
                     };
                     bytes += meta.len();
                     let mtime = meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128;
-                    let old = self.files.get(&rel).filter(|o| {
-                        // A file touched just before it was hashed may have changed since, unseen.
-                        o.size == meta.len() && o.mtime == mtime && o.inode == meta.ino() && now - mtime > 2_000_000_000
-                    });
+                    let old = self
+                        .files
+                        .get(&rel)
+                        .filter(|o| o.size == meta.len() && o.mtime == mtime && o.inode == meta.ino());
                     let stamp = match old {
                         Some(o) => o.clone(),
                         None => {
@@ -365,7 +378,10 @@ impl Index {
                     };
                     let exec = meta.permissions().mode() & 0o100 != 0;
                     tree.insert(rel.clone(), Entry::File { hash: stamp.hash.clone(), exec });
-                    files.insert(rel, stamp);
+                    // A file hashed right after it was written may change again within the same tick.
+                    if now - mtime > 2_000_000_000 {
+                        files.insert(rel, stamp);
+                    }
                 }
                 if tree.len() > MAX_FILES || bytes > MAX_BYTES {
                     bail!(
@@ -394,8 +410,8 @@ fn send_blobs(writer: &Mutex<Stream>, root: &Path, tree: &Tree, wanted: Vec<Stri
         if !wanted.contains(hash) || !sent.insert(hash) {
             continue;
         }
-        // The server hashes what it gets, so an edit in this moment is noticed there.
-        let data = fs::read(root.join(path)).with_context(|| format!("{path} disappeared while it was sent"))?;
+        // The server hashes what it gets, so an edit or deletion in this moment is noticed there.
+        let data = fs::read(root.join(path)).unwrap_or_default();
         wire::send(&mut *writer.lock().unwrap(), Kind::Blob, &lz4_flex::compress_prepend_size(&data))?;
     }
     wire::send(&mut *writer.lock().unwrap(), Kind::BlobsDone, &[])

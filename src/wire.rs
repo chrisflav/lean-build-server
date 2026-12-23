@@ -89,6 +89,9 @@ pub fn recv(r: &mut impl Read) -> Result<(Kind, Vec<u8>)> {
     Ok((Kind::from(head[0])?, data))
 }
 
+/// The failure after which a client looks at its files again.
+pub const CHANGED: &str = "a file changed while it was sent";
+
 pub fn send_json(w: &mut impl Write, kind: Kind, value: &impl Serialize) -> Result<()> {
     send(w, kind, &lz4_flex::compress_prepend_size(&serde_json::to_vec(value)?))
 }

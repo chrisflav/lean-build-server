@@ -6,7 +6,7 @@ use crate::deps::{self, Deps};
 use crate::net::{Listener, Stream, PING};
 use crate::sandbox::{Bwrap, Sight, View, SOCKET, STATE, TOOLCHAIN};
 use crate::wire::{self, Entry, Hello, Kind, Source, Tree};
-use crate::workspace::{self, Blobs, Workspace};
+use crate::workspace::{self, Active, Blobs, Workspace};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -135,7 +135,11 @@ impl Server {
                 return;
             }
         });
+        let once = hello.projectless.then(|| self.workspace(&hello)).transpose()?;
         let result = self.command(stream, writer, hello);
+        if let Some(w) = once {
+            let _ = deps::remove_tree(&w.dir);
+        }
         over.store(true, Ordering::SeqCst);
         result
     }
@@ -186,7 +190,7 @@ impl Server {
         }
         let workspace = self.workspace(&hello)?;
         deps::touch(&workspace.dir);
-        let tree = self.synchronize(stream, writer, &hello, &workspace)?;
+        let (tree, _active) = self.synchronize(stream, writer, &hello, &workspace)?;
         // Its own scope, so that a slow download counts as progress and not as silence.
         let toolchain = self.deps.toolchain(hello.toolchain.as_deref(), &|t| say(writer, t))?;
         let updating = program == "lake" && matches!(first, "update" | "upgrade");
@@ -261,11 +265,18 @@ impl Server {
         wire::send(&mut *writer.lock().unwrap(), Kind::Exit, &code.to_be_bytes())
     }
 
-    fn synchronize(&self, stream: &mut Stream, writer: &Writer, hello: &Hello, w: &Workspace) -> Result<Tree> {
+    fn synchronize(
+        &self,
+        stream: &mut Stream,
+        writer: &Writer,
+        hello: &Hello,
+        w: &Arc<Workspace>,
+    ) -> Result<(Tree, Active)> {
         let mut state = w.lock();
+        let active = w.begin(&mut state)?;
         if hello.projectless || wire::tree_digest(&state.tree) == hello.tree {
             wire::send(&mut *writer.lock().unwrap(), Kind::TreeKnown, &[])?;
-            return Ok(state.tree.clone());
+            return Ok((state.tree.clone(), active));
         }
         let mut next = |want: Kind| loop {
             let (kind, data) = wire::recv(stream)?;
@@ -286,7 +297,7 @@ impl Server {
                 }
             }
         })?;
-        Ok(tree)
+        Ok((tree, active))
     }
 
     fn weights(&self, tree: &Tree, w: &Workspace) -> HashMap<String, f64> {

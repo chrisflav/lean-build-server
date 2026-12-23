@@ -351,6 +351,24 @@ fn stopping_a_command_stops_its_work() {
         assert_eq!(first.join().unwrap().0, 124);
     });
     assert_eq!(server.count("joined"), 1);
+    // What a killed command wrote is unknown to the pod, so the next command must not see it.
+    pod.write("gen.lean", "def main : IO Unit := do\n  IO.FS.writeFile \"T/A.lean\" \"def a := 5\"\n  IO.FS.writeFile \"x\" \"\"\n  IO.sleep 60000\n");
+    pod.write("T/A.lean", "def a := 1\n#eval a\n");
+    assert_eq!(pod.run("timeout 3 lake env lean --run gen.lean").0, 124);
+    std::thread::sleep(Duration::from_millis(500));
+    let (code, text) = pod.run("(lake env ls; lake env lean T/A.lean) 2>/dev/null");
+    assert!(code == 0 && text.ends_with("1\n") && !text.contains("\nx\n"), "{text}");
+}
+
+#[test]
+fn edits_while_files_are_sent() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    // Large enough that the edits fall into scanning and sending.
+    let script =
+        "head -c 60000000 /dev/urandom > big; (for i in $(seq 40); do echo \"-- $i\" > T/A.lean; echo $i > note; \
+                  sleep 0.02; done) & lake env true 2>/dev/null; echo $?; wait; echo '#eval 7' > T/A.lean; lake env lean T/A.lean 2>/dev/null";
+    assert_eq!(pod.run(script), (0, "0\n7\n".into()));
 }
 
 #[test]

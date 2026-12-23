@@ -9,12 +9,24 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub struct Workspace {
     pub id: String,
     pub dir: PathBuf,
     state: Mutex<State>,
+    /// Commands under way.
+    active: AtomicUsize,
+}
+
+/// Counts a command for as long as it runs.
+pub struct Active(Arc<Workspace>);
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -41,7 +53,7 @@ impl Workspace {
         fs::create_dir_all(dir.join("state"))?;
         let state = fs::read(dir.join("state.json")).ok().and_then(|d| serde_json::from_slice(&d).ok());
         let state = state.unwrap_or_default();
-        Ok(Workspace { id, dir, state: Mutex::new(state) })
+        Ok(Workspace { id, dir, state: Mutex::new(state), active: AtomicUsize::new(0) })
     }
 
     pub fn project(&self) -> PathBuf {
@@ -50,6 +62,38 @@ impl Workspace {
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts a command. If a command before it was killed, what that one changed is forgotten here,
+    /// as its client never heard of it.
+    pub fn begin(self: &Arc<Self>, state: &mut State) -> Result<Active> {
+        if self.active.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(Active(self.clone()));
+        }
+        let active = Active(self.clone());
+        let root = self.project();
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![(root.clone(), String::new())];
+        while let Some((dir, prefix)) = todo.pop() {
+            for item in fs::read_dir(&dir)?.flatten() {
+                let Some(name) = item.file_name().to_str().map(String::from) else { continue };
+                let rel = format!("{prefix}{name}");
+                if rel == ".lake" {
+                    continue;
+                }
+                let meta = item.metadata()?;
+                if meta.is_dir() {
+                    todo.push((item.path(), rel + "/"));
+                } else if state.tree.contains_key(&rel) && state.stamps.get(&rel) == Some(&stamp(&meta)) {
+                    seen.insert(rel);
+                } else {
+                    fs::remove_file(item.path())?;
+                }
+            }
+        }
+        state.tree.retain(|p, _| seen.contains(p));
+        state.stamps.retain(|p, _| seen.contains(p));
+        Ok(active)
     }
 
     fn save(&self, state: &State) -> Result<()> {
@@ -231,7 +275,7 @@ impl Blobs {
     pub fn get(&self, hash: &str) -> Result<Vec<u8>> {
         let path = self.path(hash);
         crate::deps::touch(&path);
-        fs::read(&path).context("a file changed while it was sent")
+        fs::read(&path).map_err(|_| anyhow::anyhow!(wire::CHANGED))
     }
 
     pub fn put(&self, data: &[u8]) -> Result<()> {
