@@ -11,6 +11,9 @@ pub const TOOLCHAIN: &str = "/lean/toolchain";
 /// The real tools are next to their stand-ins, with this ending, so that they find the toolchain
 /// at its usual path.
 pub const REAL: &str = ".real";
+/// Saved states name Lean's libraries by the path they were loaded from, so every run has to load
+/// them from the same one. This is what `lake env` sets.
+pub const LIBRARIES: &str = "/lean/toolchain/lib/lean:/lean/toolchain/lib";
 /// The socket on which the stand-in reaches the server.
 pub const SOCKET: &str = "/lean/server.sock";
 /// Where a compile leaves its outputs, and where saved elaboration states are.

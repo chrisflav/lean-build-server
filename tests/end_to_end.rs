@@ -44,10 +44,11 @@ impl Server {
             format!("unix:{}/socket", dir.display())
         };
         let config = format!(
-            "listen = [{address:?}]\ntoken_file = {:?}\ndata_dir = {:?}\ncores = 3\nmemory_mb = 6000\ntoolchain_dirs = [{:?}]\n",
+            "listen = [{address:?}]\ntoken_file = {:?}\ndata_dir = {:?}\ncores = 3\nmemory_mb = 6000\ntoolchain_dirs = [{:?}]\ndefault_toolchain = {:?}\n",
             dir.join("token"),
             dir.join("data"),
-            toolchains()
+            toolchains(),
+            toolchain()
         );
         fs::write(dir.join("config.toml"), config).unwrap();
         let mut server = Server { child: Server::spawn(&dir), dir, address };
@@ -370,20 +371,13 @@ fn strangers_and_servers_that_are_down() {
 fn unfinished_files_resume() {
     let server = Server::start(false);
     let pod = server.pod("a");
-    // Slow enough to be worth it, with the edits below the slow part.
-    let head = "import Lean\nset_option maxHeartbeats 0\nset_option maxRecDepth 100000\n\
-                theorem slow : (List.range 2500).foldl (· + ·) 0 = 3123750 := by decide\n";
-    let body = "example : (List.range 1500).foldr (· + ·) 0 = 1124250 := by decide\n".repeat(3);
-    let head = format!("{head}{body}");
-    pod.write("T/A.lean", &head);
+    // The edit is below the slow part.
+    let head = "import Lean\n#eval (IO.sleep 5000 : IO Unit)\n";
+    pod.write("T/A.lean", head);
     let start = Instant::now();
     assert_eq!(pod.run("lake env lean T/A.lean").0, 0);
     let whole = start.elapsed();
-    if whole < Duration::from_secs(3) {
-        eprintln!("skipped: the example takes only {whole:?} here");
-        return;
-    }
-    let until = Instant::now() + Duration::from_secs(90);
+    let until = Instant::now() + Duration::from_secs(40);
     while server.count("states_saved") == 0 {
         assert!(Instant::now() < until, "no state was saved: {}", server.log());
         std::thread::sleep(Duration::from_millis(200));
@@ -391,7 +385,20 @@ fn unfinished_files_resume() {
     pod.write("T/A.lean", &format!("{head}theorem last : 1 = 2 := rfl\n"));
     let start = Instant::now();
     let (code, text) = pod.run("lake env lean T/A.lean");
-    assert!(code == 1 && text.contains("T/A.lean:8:"), "{text}");
+    assert!(code == 1 && text.contains("T/A.lean:3:"), "{text}");
     assert_eq!(server.count("resumed"), 1);
     assert!(start.elapsed() < whole / 2, "{:?} against {whole:?}", start.elapsed());
+    // Another import: the state must not be used, whatever it would say.
+    pod.write("T/B.lean", "import T.A\n#eval (IO.sleep 3000 : IO Unit)\n#print axioms last\n");
+    pod.write("T/A.lean", "theorem last : 1 = 1 := rfl\n");
+    assert_eq!(pod.run("lake build T.A && lake env lean T/B.lean").0, 0);
+    let until = Instant::now() + Duration::from_secs(40);
+    while server.count("states_saved") == 1 {
+        assert!(Instant::now() < until, "no state was saved: {}", server.log());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    pod.write("T/A.lean", "axiom other : 1 = 1\ntheorem last : 1 = 1 := other\n");
+    let (_, text) = pod.run("lake build T.A && lake env lean T/B.lean");
+    assert!(text.contains("depends on axioms: [other]"), "{text}");
+    assert_eq!(server.count("resumed"), 1);
 }

@@ -1,6 +1,6 @@
 //! What Lake finds as `lean` on the server: it hands the call over and relays the answer.
 
-use crate::sandbox::{REAL, SOCKET, TOOLCHAIN};
+use crate::sandbox::{LIBRARIES, REAL, SOCKET, TOOLCHAIN};
 use crate::wire::{self, ExecReply, Kind, ToolCall};
 use anyhow::{bail, Context, Result};
 use std::io::Write;
@@ -10,6 +10,10 @@ use std::process::Command;
 
 pub fn run(tool: &str, args: Vec<String>) -> Result<i32> {
     let real = |args: &[String]| Command::new(format!("{TOOLCHAIN}/bin/{tool}{REAL}")).args(args).exec();
+    let libraries = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+    if !libraries.starts_with(LIBRARIES) {
+        std::env::set_var("LD_LIBRARY_PATH", format!("{LIBRARIES}:{libraries}").trim_end_matches(':'));
+    }
     // Lake asks these on every start; they need no scheduling.
     let asks = [
         "--githash",

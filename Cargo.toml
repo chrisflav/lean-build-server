@@ -20,3 +20,7 @@ strip = true
 
 [dev-dependencies]
 serde_json = "1"
+
+# Hashing a toolchain is too slow otherwise.
+[profile.dev.package."*"]
+opt-level = 3

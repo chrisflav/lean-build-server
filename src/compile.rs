@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::deps::{self, Base, Digest, Toolchain};
 use crate::safefs;
-use crate::sandbox::{Bwrap, Place, Sight, View, OUT, STATE, TOOLCHAIN};
+use crate::sandbox::{Bwrap, Place, Sight, View, LIBRARIES, OUT, STATE, TOOLCHAIN};
 use crate::sched::{Class, Permit, Request, Scheduler};
 use crate::wire::{self, ExecReply, Kind, ToolCall};
 use crate::workspace::Workspace;
@@ -551,6 +551,7 @@ impl Compiler {
         for (k, v) in &plan.env {
             b.env(k, v);
         }
+        b.env("LD_LIBRARY_PATH", LIBRARIES);
         b.env("LEAN_NUM_THREADS", &permit.threads.to_string());
         let mut args = plan.args.clone();
         args.extend(state);
