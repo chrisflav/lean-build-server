@@ -1,0 +1,26 @@
+[package]
+name = "lean-build-server"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "Central build server for Lean: thin lake/lean clients, shared results, one scheduler"
+
+[dependencies]
+anyhow = "1"
+blake3 = { version = "1", features = ["pure"] }
+libc = "0.2"
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[profile.release]
+panic = "unwind"
+strip = true
+
+[dev-dependencies]
+serde_json = "1"
+
+# Hashing a toolchain is too slow otherwise.
+[profile.dev.package."*"]
+opt-level = 3
