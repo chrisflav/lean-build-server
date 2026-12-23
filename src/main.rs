@@ -28,7 +28,8 @@ const USAGE: &str = "usage:
 The client reads /etc/lean-build-server/client.toml (or $LBS_CONFIG), and the variables
 LBS_ADDRESS (unix:/path or host:port), LBS_TOKEN or LBS_TOKEN_FILE, LBS_WAIT_SECONDS (how
 long to wait for a server that is down) and LBS_SOURCES=0 (do not fetch the sources of
-dependencies).";
+dependencies). Only variables named LEAN_* and LAKE_* reach the command, and those listed in
+LBS_ENV, separated by commas.";
 
 fn main() {
     let mut args = std::env::args();

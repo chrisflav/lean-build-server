@@ -6,8 +6,9 @@ use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::sync::Mutex;
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 const MAX_FRAME: usize = 1 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +21,7 @@ pub enum Kind {
     Stdin,
     StdinEof,
     Ping,
-    /// The server knows this tree already.
+    /// The server has this tree, and starts the command.
     TreeKnown,
     NeedManifest,
     NeedBlobs,
@@ -32,12 +33,14 @@ pub enum Kind {
     Fail,
     /// The stand-in should run the real tool itself, with these arguments.
     Exec,
+    /// A part of the contents that the last `File` or `Source` announced.
+    Data,
 }
 
 impl Kind {
     fn from(byte: u8) -> Result<Kind> {
         use Kind::*;
-        const ALL: [Kind; 17] = [
+        const ALL: [Kind; 18] = [
             Hello,
             Manifest,
             Blob,
@@ -55,6 +58,7 @@ impl Kind {
             Exit,
             Fail,
             Exec,
+            Data,
         ];
         ALL.get((byte as usize).wrapping_sub(1)).copied().with_context(|| format!("unknown frame kind {byte}"))
     }
@@ -94,6 +98,16 @@ pub const CHANGED: &str = "a file changed while it was sent";
 
 pub fn send_json(w: &mut impl Write, kind: Kind, value: &impl Serialize) -> Result<()> {
     send(w, kind, &lz4_flex::compress_prepend_size(&serde_json::to_vec(value)?))
+}
+
+/// Sends a header and the contents it announces, letting others send in between.
+pub fn send_with_data<W: Write>(w: &Mutex<W>, kind: Kind, header: &impl Serialize, data: &[u8]) -> Result<()> {
+    send_json(&mut *w.lock().unwrap(), kind, header)?;
+    for part in data.chunks(4 << 20) {
+        let part = lz4_flex::compress_prepend_size(part);
+        send(&mut *w.lock().unwrap(), Kind::Data, &part)?;
+    }
+    Ok(())
 }
 
 pub fn from_json<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
@@ -184,7 +198,8 @@ pub struct Change {
     pub before: Option<Entry>,
     /// `None` if the command deleted the file.
     pub after: Option<Entry>,
-    pub data: Vec<u8>,
+    /// How many bytes of `Data` follow.
+    pub size: u64,
 }
 
 /// Source files of one dependency, sent in several frames.
@@ -192,7 +207,8 @@ pub struct Change {
 pub struct Source {
     pub package: String,
     pub rev: String,
-    pub files: Vec<(String, Vec<u8>)>,
+    /// Names and sizes; the contents follow as `Data`, one after the other.
+    pub files: Vec<(String, u64)>,
     pub last: bool,
 }
 

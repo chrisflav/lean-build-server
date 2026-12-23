@@ -32,6 +32,8 @@ pub struct View {
     /// The same directory outside.
     pub host: PathBuf,
     pub tmp: PathBuf,
+    /// Takes the place of the build directory `.lake`.
+    pub lake: Option<PathBuf>,
     pub toolchain: PathBuf,
     pub objects: PathBuf,
     /// Finished dependencies, mounted read-only: name and directory outside.
@@ -98,6 +100,8 @@ pub enum Sight {
     Command,
     /// Everything, read-only.
     Project,
+    /// Everything, writable, but of the build directory only what the compile uses.
+    Check,
     /// Only what the compile declares as its inputs; `host` holds nothing else.
     Declared,
 }
@@ -168,15 +172,18 @@ impl Bwrap {
             self.bind(false, &view.objects, OBJECTS);
         }
         for (inside, outside) in &view.extra {
-            self.bind(sight == Sight::Command, outside, inside);
+            self.bind(matches!(sight, Sight::Command | Sight::Check), outside, inside);
         }
         match sight {
-            Sight::Command => {
+            Sight::Command | Sight::Check => {
                 self.bind(true, &view.host, &view.root);
             }
             Sight::Project | Sight::Declared => {
                 self.bind(false, &view.host, &view.root);
             }
+        }
+        if let Some(lake) = &view.lake {
+            self.bind(false, lake, &format!("{}/.lake", view.root));
         }
         for (name, dir) in &view.packages {
             self.bind(false, dir, &format!("{}/.lake/packages/{name}", view.root));
@@ -191,7 +198,8 @@ impl Bwrap {
     pub fn command(&self, cwd: &str, program: &str, args: &[String]) -> Command {
         use std::os::unix::process::CommandExt;
         let mut c = Command::new("bwrap");
-        c.args(&self.args).args(["--chdir", cwd, "--", program]).args(args);
+        // An empty directory in the pod is not known here.
+        c.args(&self.args).args(["--dir", cwd, "--chdir", cwd, "--", program]).args(args);
         c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         unsafe {
             c.pre_exec(|| {

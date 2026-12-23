@@ -13,10 +13,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -44,6 +45,11 @@ pub fn serve(path: &str) -> Result<()> {
     deps::remove_tree(&data.join("run"))?;
     fs::create_dir_all(data.join("run"))?;
     let objects = Arc::new(Objects::new(data)?);
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    if fs::read_to_string(data.join("boot")).is_ok_and(|b| b != boot) {
+        objects.verify_recent()?;
+    }
+    fs::write(data.join("boot"), boot)?;
     let server = Arc::new(Server {
         token,
         compiler: Arc::new(Compiler::new(config.clone(), objects.clone())),
@@ -176,7 +182,7 @@ impl Server {
         let plain = |p: &str| p.starts_with('/') && wire::relative_parts(&p[1..]).is_ok();
         let reserved = ["/usr", "/lean", "/proc", "/dev", "/etc", "/bin", "/lib", "/lib64", "/nix", "/sbin"];
         let taken = |p: &str| reserved.iter().any(|r| p == *r || p.starts_with(&format!("{r}/")));
-        if !plain(&hello.root) || !plain(&hello.cwd) || taken(&hello.root) {
+        if !plain(&hello.root) || !(plain(&hello.cwd) || hello.cwd == "/") || taken(&hello.root) {
             bail!("the build server cannot use a project at {:?}", hello.root);
         }
         let program = hello.argv.first().map(String::as_str).unwrap_or_default();
@@ -209,6 +215,7 @@ impl Server {
 
         let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
         let cache = program == "lake" && matches!(words[..], ["exe" | "exec", "cache", "get" | "get!" | "get-", ..]);
+        let mut changes = vec![];
         let code = if cache && mounted.contains_key("mathlib") {
             say(writer, "Mathlib is already compiled on the build server; there is nothing to download");
             0
@@ -218,14 +225,16 @@ impl Server {
                 root: hello.root.clone(),
                 host: workspace.project(),
                 tmp: scratch.0.join("tmp"),
+                lake: None,
                 toolchain: toolchain.dir.clone(),
                 objects: self.compiler.objects.dir().to_path_buf(),
                 packages: mounted,
                 extra: BTreeMap::new(),
             };
             for (i, e) in hello.extra.iter().enumerate() {
+                // A program of the system, which the server has itself.
                 if !plain(&e.path) || taken(&e.path) {
-                    bail!("the build server cannot use {}", e.path);
+                    continue;
                 }
                 match view.place(&e.path) {
                     Some(crate::sandbox::Place::Open(root, rel)) => {
@@ -247,6 +256,7 @@ impl Server {
                 base,
                 toolchain: toolchain.clone(),
                 over: AtomicBool::new(false),
+                settled: AtomicBool::new(false),
                 done_with: Mutex::default(),
             });
             let code = self.execute(stream, writer, &hello, &cmd, &scratch.0, network);
@@ -255,12 +265,16 @@ impl Server {
                 eprintln!("{}: tidying up: {e:#}", workspace.id);
             }
             match code? {
-                Some(code) => code,
+                Some(code) => {
+                    changes = workspace.changes(hello.projectless)?;
+                    cmd.settled.store(true, Ordering::SeqCst);
+                    code
+                }
                 None => return Ok(()),
             }
         };
-        for change in workspace.changes(hello.projectless)? {
-            wire::send_json(&mut *writer.lock().unwrap(), Kind::File, &change)?;
+        for (change, data) in changes {
+            wire::send_with_data(writer, Kind::File, &change, &data)?;
         }
         if hello.want_sources && !hello.projectless {
             for p in &all {
@@ -304,6 +318,7 @@ impl Server {
                 }
             }
         })?;
+        wire::send(&mut *writer.lock().unwrap(), Kind::TreeKnown, &[])?;
         Ok((tree, active))
     }
 
@@ -347,8 +362,12 @@ impl Server {
         {
             let (compiler, cmd) = (self.compiler.clone(), Arc::downgrade(cmd));
             std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
+                for stream in listener.incoming() {
                     let Some(cmd) = cmd.upgrade().filter(|c| !c.over.load(Ordering::SeqCst)) else { return };
+                    let Ok(stream) = stream else {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    };
                     let compiler = compiler.clone();
                     std::thread::spawn(move || {
                         if let Err(e) = compiler.serve(stream, &cmd) {
@@ -360,6 +379,7 @@ impl Server {
                 }
             });
         }
+        let _end = End { cmd: cmd.clone(), dir };
         let mut b = Bwrap::new(&self.config, network);
         b.view(&cmd.view, Sight::Command, None);
         b.stand_in(&cmd.toolchain.dir, &self.program)?;
@@ -373,7 +393,15 @@ impl Server {
         b.env("LAKE_ARTIFACT_CACHE", "false").env("MATHLIB_NO_CACHE_ON_UPDATE", "1");
         let mut command = b.command(&hello.cwd, &format!("{TOOLCHAIN}/bin/{}", hello.argv[0]), &hello.argv[1..]);
         let mut child = command.stdin(Stdio::piped()).spawn().context("cannot run bwrap")?;
-        let mut input = child.stdin.take();
+        // From here on a client may leave its output unread for long, as with `| less`. If it is gone,
+        // the thread that reads from it notices, and ends all sending.
+        stream.wait_for_reader()?;
+        let (to_input, input) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+        let mut child_input = child.stdin.take().unwrap();
+        std::thread::spawn(move || {
+            // A command that does not read its input is no error.
+            while input.recv().is_ok_and(|data| child_input.write_all(&data).is_ok()) {}
+        });
         let out = [
             (child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), Kind::Stdout),
             (child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>), Kind::Stderr),
@@ -400,20 +428,25 @@ impl Server {
         let mut incoming = stream.try_clone()?;
         let gone = lost.clone();
         std::thread::spawn(move || {
-            loop {
+            let mut to_input = Some(to_input);
+            'client: loop {
                 match wire::recv(&mut incoming) {
-                    Ok((Kind::Stdin, data)) => {
-                        // A command that does not read its input is no error.
-                        if input.as_mut().is_some_and(|i| i.write_all(&data).is_err()) {
-                            input = None;
+                    Ok((Kind::Stdin, mut data)) => {
+                        while let Some(Err(TrySendError::Full(back))) = to_input.as_ref().map(|i| i.try_send(data)) {
+                            if incoming.hung_up() {
+                                break 'client;
+                            }
+                            data = back;
+                            std::thread::sleep(Duration::from_millis(20));
                         }
                     }
-                    Ok((Kind::StdinEof, _)) => input = None,
+                    Ok((Kind::StdinEof, _)) => to_input = None,
                     Ok(_) => {}
                     Err(_) => break,
                 }
             }
             gone.store(true, Ordering::SeqCst);
+            incoming.shutdown();
         });
         let status = loop {
             if let Some(status) = child.try_wait()? {
@@ -437,8 +470,10 @@ impl Server {
         let mut files = vec![];
         let mut size = 0;
         let send = |files: Vec<(String, Vec<u8>)>, last: bool| {
-            let source = Source { package: p.name.clone(), rev: p.rev.clone(), files, last };
-            wire::send_json(&mut *writer.lock().unwrap(), Kind::Source, &source)
+            let sizes = files.iter().map(|(name, data)| (name.clone(), data.len() as u64)).collect();
+            let source = Source { package: p.name.clone(), rev: p.rev.clone(), files: sizes, last };
+            let data: Vec<u8> = files.into_iter().flat_map(|(_, data)| data).collect();
+            wire::send_with_data(writer, Kind::Source, &source, &data)
         };
         let mut todo = vec![(root, String::new())];
         while let Some((dir, prefix)) = todo.pop() {
@@ -495,7 +530,21 @@ impl Server {
         }
         self.compiler.clean()?;
         let states = list(data.join("workspaces")).into_iter().flat_map(|w| list(w.join("state"))).collect();
-        shrink(states, "imports", self.config.snapshots_gb << 30)
+        shrink(states, "fits", self.config.snapshots_gb << 30)
+    }
+}
+
+/// Ends the thread that serves a command's compiles, however the command ended.
+struct End {
+    cmd: Arc<Cmd>,
+    dir: fs::File,
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.cmd.over.store(true, Ordering::SeqCst);
+        // It waits for a connection.
+        let _ = UnixStream::connect(format!("/proc/self/fd/{}/sock", self.dir.as_raw_fd()));
     }
 }
 

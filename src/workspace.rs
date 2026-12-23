@@ -7,10 +7,11 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub struct Workspace {
     pub id: String,
@@ -22,8 +23,6 @@ pub struct Workspace {
     scanned: Mutex<u64>,
     /// Held to replace or take a saved state.
     states: Mutex<()>,
-    /// Shared by runs that load a saved state, exclusive for whoever replaces compiled files.
-    compiled: RwLock<()>,
 }
 
 /// Counts a command for as long as it runs.
@@ -66,7 +65,6 @@ impl Workspace {
             active: AtomicUsize::new(0),
             scanned: Mutex::default(),
             states: Mutex::default(),
-            compiled: RwLock::default(),
         })
     }
 
@@ -79,16 +77,13 @@ impl Workspace {
         self.active.load(Ordering::SeqCst) <= 1
     }
 
+    /// Digest of the project's files, to notice changes.
+    pub fn look(&self) -> String {
+        wire::tree_digest(&self.lock().tree)
+    }
+
     pub fn states(&self) -> MutexGuard<'_, ()> {
         self.states.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub fn loading(&self) -> RwLockReadGuard<'_, ()> {
-        self.compiled.read().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub fn replacing(&self) -> RwLockWriteGuard<'_, ()> {
-        self.compiled.write().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
@@ -111,16 +106,13 @@ impl Workspace {
         if others > 0 {
             return Ok(active);
         }
-        for left in fs::read_dir(self.dir.join("state"))?.flatten() {
-            if left.file_name().to_string_lossy().starts_with("run-") {
-                remove_tree(&left.path())?;
-            }
-        }
+        // A command may have put links here, which must not lead the server elsewhere.
+        safefs::directory(&self.project(), ".lake/packages")?;
         let root = self.project();
         let mut seen = BTreeSet::new();
         let mut todo = vec![(root.clone(), String::new())];
         while let Some((dir, prefix)) = todo.pop() {
-            for item in fs::read_dir(&dir)?.flatten() {
+            for item in safefs::entries(&dir)? {
                 let Some(name) = item.file_name().to_str().map(String::from) else { continue };
                 let rel = format!("{prefix}{name}");
                 if rel == ".lake" {
@@ -202,14 +194,14 @@ impl Workspace {
     }
 
     /// Finds the project files that commands changed since the last look.
-    pub fn changes(&self, projectless: bool) -> Result<Vec<Change>> {
+    pub fn changes(&self, projectless: bool) -> Result<Vec<(Change, Vec<u8>)>> {
         let mut state = self.lock();
         let root = self.project();
         let mut seen = BTreeSet::new();
         let mut out = vec![];
         let mut todo = vec![(root.clone(), String::new())];
         while let Some((dir, prefix)) = todo.pop() {
-            for item in fs::read_dir(&dir)?.flatten() {
+            for item in safefs::entries(&dir)? {
                 let Some(name) = item.file_name().to_str().map(String::from) else { continue };
                 let skip = name == ".lake" || (name == ".git" && !projectless) || name.starts_with(".lbs-tmp-");
                 if skip {
@@ -238,7 +230,7 @@ impl Workspace {
                 state.stamps.insert(rel.clone(), stamp(&meta));
                 let before = state.tree.insert(rel.clone(), after.clone());
                 if before.as_ref() != Some(&after) {
-                    out.push(Change { path: rel, before, after: Some(after), data });
+                    out.push((Change { path: rel, before, after: Some(after), size: data.len() as u64 }, data));
                 }
             }
         }
@@ -246,11 +238,13 @@ impl Workspace {
         for path in gone {
             state.stamps.remove(&path);
             let before = state.tree.remove(&path);
-            out.push(Change { path, before, after: None, data: vec![] });
+            out.push((Change { path, before, after: None, size: 0 }, vec![]));
         }
         if !out.is_empty() {
             self.save(&state)?;
         }
+        // Deletions first: a directory may have taken the place of a file.
+        out.sort_by_key(|(c, _)| c.after.is_some());
         Ok(out)
     }
 
@@ -261,17 +255,14 @@ impl Workspace {
         wanted: &[(Package, PathBuf)],
         mounted: &BTreeMap<String, PathBuf>,
     ) -> Result<()> {
-        let into = self.project().join(".lake/packages");
-        if fs::symlink_metadata(&into).map_or(true, |m| !m.is_dir()) {
-            let _ = fs::remove_file(&into);
-            fs::create_dir_all(&into)?;
-        }
+        let opened = safefs::directory(&self.project(), ".lake/packages")?;
+        // Of this process by number, as `cp` uses it too.
+        let into = PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), opened.as_raw_fd()));
         for (p, source) in wanted {
             let to = into.join(&p.name);
             if state.packages.get(&p.name) == Some(&p.rev) && to.join(".git").is_dir() {
                 continue;
             }
-            let _nobody_loads = self.replacing();
             state.packages.remove(&p.name);
             clear(&to)?;
             copy_tree(source, &to).with_context(|| format!("installing {}", p.name))?;
@@ -282,7 +273,6 @@ impl Workspace {
             let to = into.join(name);
             let empty = to.is_dir() && fs::read_dir(&to)?.next().is_none();
             if !empty || fs::symlink_metadata(&to)?.is_symlink() {
-                let _nobody_loads = self.replacing();
                 clear(&to)?;
                 fs::create_dir(&to)?;
             }
@@ -367,8 +357,8 @@ pub fn weights(files: &HashMap<String, (Vec<String>, f64)>) -> HashMap<String, f
     done
 }
 
-/// The modules a file imports, read from its header.
-pub fn imports(text: &str) -> Vec<String> {
+/// The words of each line of a file's header.
+pub fn header(text: &str) -> Vec<Vec<&str>> {
     let mut out = vec![];
     let mut comment = 0;
     for line in text.lines() {
@@ -379,16 +369,24 @@ pub fn imports(text: &str) -> Vec<String> {
             continue;
         }
         let words: Vec<&str> = line.split("--").next().unwrap_or("").split_whitespace().collect();
-        if words.is_empty() || words == ["module"] || words == ["prelude"] {
-            continue;
-        }
-        let Some(at) = words.iter().position(|w| *w == "import") else { break };
-        if words[..at].iter().any(|w| !matches!(*w, "public" | "meta" | "private")) {
+        let known = |w: &&str| matches!(*w, "public" | "meta" | "private" | "import" | "module" | "prelude");
+        if words.first().is_some_and(|w| !known(&w)) {
             break;
         }
-        out.extend(words[at + 1..].iter().filter(|w| **w != "all").map(|w| w.to_string()));
+        if !words.is_empty() {
+            out.push(words);
+        }
     }
     out
+}
+
+/// The modules a file imports, read from its header.
+pub fn imports(text: &str) -> Vec<String> {
+    let modules = header(text).into_iter().filter_map(|line| {
+        let at = line.iter().position(|w| *w == "import")?;
+        Some(line[at + 1..].iter().filter(|w| **w != "all").map(|w| w.to_string()).collect::<Vec<_>>())
+    });
+    modules.flatten().collect()
 }
 
 #[cfg(test)]
@@ -434,6 +432,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lbs-test-{}", std::process::id()));
         let w = Workspace::open(dir.clone(), "w".into()).unwrap();
         std::os::unix::fs::symlink("/etc", w.project().join("out")).unwrap();
+        // Nor does a build directory that is a link.
+        let precious = dir.join("precious/packages/p");
+        fs::create_dir_all(&precious).unwrap();
+        fs::remove_dir_all(w.project().join(".lake")).unwrap();
+        std::os::unix::fs::symlink(dir.join("precious"), w.project().join(".lake")).unwrap();
+        w.install(&mut w.lock(), &[], &BTreeMap::from([("p".to_string(), PathBuf::new())])).unwrap();
+        assert!(precious.is_dir() && w.project().join(".lake/packages/p").is_dir());
+        assert!(!w.project().join(".lake").symlink_metadata().unwrap().is_symlink());
+        // A file takes the place of directories without files.
+        fs::create_dir_all(w.project().join("d/e")).unwrap();
+        safefs::write(&w.project(), "d", b"x", false).unwrap();
         assert!(safefs::read(&w.project(), "out/hostname").is_err());
         // Writing replaces the link instead of following it.
         safefs::write(&w.project(), "out/new", b"x", false).unwrap();

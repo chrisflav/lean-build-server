@@ -5,7 +5,7 @@
 
 use anyhow::{bail, Result};
 use std::ffi::CString;
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -74,8 +74,8 @@ fn rename(dir: &OwnedFd, tmp: &str, name: &str) -> Result<()> {
     let (from, to) = (c(tmp)?, c(name)?);
     let go = || check(unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) });
     if let Err(e) = go() {
-        // An (empty) directory in the way.
-        unsafe { libc::unlinkat(dir.as_raw_fd(), to.as_ptr(), libc::AT_REMOVEDIR) };
+        // Directories in the way go if no file is left in them.
+        remove_empty(&Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name));
         if go().is_err() {
             unsafe { libc::unlinkat(dir.as_raw_fd(), from.as_ptr(), 0) };
             return Err(e.into());
@@ -84,17 +84,42 @@ fn rename(dir: &OwnedFd, tmp: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn write(root: &Path, rel: &str, data: &[u8], exec: bool) -> Result<Metadata> {
+fn remove_empty(dir: &Path) {
+    for item in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if item.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_empty(&item.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Opens a directory below `root`, replacing links and files in the way. What is done by way of
+/// `/proc/<pid>/fd` then happens in this directory and nowhere else.
+pub fn directory(root: &Path, rel: &str) -> Result<OwnedFd> {
+    Ok(parent(root, &format!("{rel}/x"), true)?.0)
+}
+
+/// Lists a directory even if a command took away the permission to.
+pub fn entries(dir: &Path) -> io::Result<Vec<std::fs::DirEntry>> {
+    use std::os::unix::fs::PermissionsExt;
+    let list = || Ok(std::fs::read_dir(dir)?.flatten().collect());
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && m.permissions().mode() & 0o700 != 0o700 => {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+            list()
+        }
+        _ => list(),
+    }
+}
+
+pub fn write(root: &Path, rel: &str, data: &[u8], exec: bool) -> Result<()> {
     let (dir, name) = parent(root, rel, true)?;
     let tmp = temporary();
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let mode = if exec { 0o755 } else { 0o644 };
     let fd = check(unsafe { libc::openat(dir.as_raw_fd(), c(&tmp)?.as_ptr(), flags, mode) })?;
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(data)?;
-    let meta = file.metadata()?;
-    rename(&dir, &tmp, name)?;
-    Ok(meta)
+    unsafe { File::from_raw_fd(fd) }.write_all(data)?;
+    rename(&dir, &tmp, name)
 }
 
 pub fn link(root: &Path, rel: &str, target: &str) -> Result<()> {

@@ -51,6 +51,9 @@ struct Running {
     now_mb: u64,
     peak_mb: u64,
     evicted: Arc<AtomicBool>,
+    /// How many requests below this job wait or run. Meanwhile it only waits for them, and its
+    /// place is theirs.
+    lent: usize,
 }
 
 #[derive(Default)]
@@ -77,6 +80,22 @@ pub struct Permit {
     id: u64,
     pub threads: usize,
     pub evicted: Arc<AtomicBool>,
+}
+
+pub struct Lent {
+    scheduler: Arc<Scheduler>,
+    ids: Vec<u64>,
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let mut state = self.scheduler.state.lock().unwrap();
+        for id in &self.ids {
+            if let Some(r) = state.running.get_mut(id) {
+                r.lent -= 1;
+            }
+        }
+    }
 }
 
 /// A job that has waited this long is not overtaken by smaller ones any more.
@@ -132,7 +151,7 @@ impl Scheduler {
             if self.choose(&state) == Some(id) {
                 let at = state.waiting.iter().position(|w| w.id == id).unwrap();
                 let request = state.waiting.swap_remove(at).request;
-                let free = self.cores.saturating_sub(state.running.len() + 1);
+                let free = self.cores.saturating_sub(state.running.values().filter(|r| r.lent == 0).count() + 1);
                 // Lean checks the proofs of one file in parallel, so idle cores are worth lending.
                 let threads = (1 + free / (state.waiting.len() + 1)).clamp(1, 8);
                 let evicted = Arc::new(AtomicBool::new(false));
@@ -145,6 +164,7 @@ impl Scheduler {
                         now_mb: 0,
                         peak_mb: 0,
                         evicted: evicted.clone(),
+                        lent: 0,
                     },
                 );
                 self.turn.notify_all();
@@ -155,6 +175,20 @@ impl Scheduler {
             }
             state = self.turn.wait_timeout(state, Duration::from_millis(250)).unwrap().0;
         }
+    }
+
+    /// To be held while a request of one of these processes, or of a child of theirs, is served.
+    /// A `lean --run` that calls `lake build` would otherwise wait for its own place.
+    pub fn lend(self: &Arc<Self>, pids: &[u32]) -> Lent {
+        let mut state = self.state.lock().unwrap();
+        let holders = state.running.iter_mut().filter(|(_, r)| r.pid.is_some_and(|p| pids.contains(&p)));
+        let ids = holders.map(|(id, r)| {
+            r.lent += 1;
+            *id
+        });
+        let ids = ids.collect();
+        self.turn.notify_all();
+        Lent { scheduler: self.clone(), ids }
     }
 
     /// Stops the spare jobs because another job waits.
@@ -170,11 +204,12 @@ impl Scheduler {
 
     /// The job whose turn it is, if there is room for it.
     fn choose(&self, state: &State) -> Option<u64> {
-        let busy = state.running.len();
-        let interactive_running = state.running.values().filter(|r| r.request.class == Class::Check).count();
+        let active = || state.running.values().filter(|r| r.lent == 0);
+        let busy = active().count();
+        let interactive_running = active().filter(|r| r.request.class == Class::Check).count();
         let used: u64 = state.running.values().map(|r| r.request.memory_mb.max(r.now_mb)).sum();
         let mut load: HashMap<&str, usize> = HashMap::new();
-        for r in state.running.values() {
+        for r in active() {
             *load.entry(r.request.workspace.as_str()).or_default() += 1;
         }
         let mut order: Vec<&Waiting> = state.waiting.iter().collect();
@@ -217,7 +252,12 @@ impl Scheduler {
             }
         }
         if total > self.memory_mb {
-            let youngest = state.running.values().filter(|r| r.pid.is_some()).max_by_key(|r| r.started);
+            // Builds are repeated, a check would have to be repeated by whoever asked for it.
+            let youngest = state
+                .running
+                .values()
+                .filter(|r| r.pid.is_some())
+                .max_by_key(|r| (r.lent == 0, r.request.class, r.started));
             if let Some(r) = youngest {
                 if !r.evicted.swap(true, Ordering::SeqCst) {
                     let pid = r.pid.unwrap();
@@ -318,6 +358,22 @@ mod tests {
 
     fn scheduler(cores: usize) -> Arc<Scheduler> {
         Scheduler::new(cores, 1000, 100, PathBuf::from("/nonexistent/history"))
+    }
+
+    #[test]
+    fn a_job_lends_its_place_to_what_it_waits_for() {
+        let s = scheduler(1);
+        let outer = s.acquire(request("a", 1.0, 100, false), &|| false).unwrap();
+        outer.watch(4_000_000);
+        let start = Instant::now();
+        let late = || start.elapsed() > Duration::from_millis(300);
+        assert!(s.acquire(request("a", 2.0, 100, false), &late).is_none());
+        let lent = s.lend(&[7, 4_000_000]);
+        let inner = s.acquire(request("a", 2.0, 100, false), &|| false).unwrap();
+        drop((inner, lent));
+        let start = Instant::now();
+        assert!(s.acquire(request("a", 2.0, 100, false), &|| start.elapsed() > Duration::from_millis(300)).is_none());
+        outer.unwatch();
     }
 
     /// Queues the requests behind a running job and returns the order in which they ran.

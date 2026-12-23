@@ -111,6 +111,36 @@ impl Objects {
         Ok(())
     }
 
+    /// Deletes files that a crash of the machine left incomplete: those among the ones written or
+    /// used in the hour before whose content is not what their name says.
+    pub fn verify_recent(&self) -> Result<()> {
+        let mut all = vec![];
+        for part in 0..256 {
+            for item in self.list(&format!("{part:02x}"))? {
+                all.push((item.metadata()?.modified()?, item.path()));
+            }
+        }
+        let Some(last) = all.iter().map(|a| a.0).max() else { return Ok(()) };
+        for (time, path) in all {
+            if last.duration_since(time).is_ok_and(|d| d < Duration::from_secs(3600)) {
+                let digest = blake3::hash(&fs::read(&path)?).to_hex().to_string();
+                if self.path(&digest) != path {
+                    eprintln!("deleting the damaged file {}", path.display());
+                    fs::remove_file(path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn list(&self, part: &str) -> Result<Vec<fs::DirEntry>> {
+        let dir = self.dir.join(part);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o711))?;
+        let names = fs::read_dir(&dir)?.flatten().collect();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(CLOSED))?;
+        Ok(names)
+    }
+
     pub fn size(&self, digest: &str) -> u64 {
         fs::metadata(self.path(digest)).map_or(0, |m| m.len())
     }
@@ -121,11 +151,7 @@ impl Objects {
         let mut freed = 0;
         for part in 0..256 {
             let part = format!("{part:02x}");
-            let dir = self.dir.join(&part);
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o711 | 0o400))?;
-            let names: Vec<_> = fs::read_dir(&dir)?.flatten().collect();
-            fs::set_permissions(&dir, fs::Permissions::from_mode(CLOSED))?;
-            for item in names {
+            for item in self.list(&part)? {
                 if used.contains(&format!("{part}{}", item.file_name().to_string_lossy())) {
                     continue;
                 }
@@ -179,6 +205,12 @@ mod tests {
         assert_eq!(o.sweep(&used, Duration::from_secs(60)).unwrap(), 0);
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(o.sweep(&used, Duration::ZERO).unwrap(), 1);
+        // What a crash may leave.
+        fs::set_permissions(o.path(&a), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(o.path(&a), "").unwrap();
+        o.verify_recent().unwrap();
+        assert!(!o.need([a.as_str()]));
+        o.put(b"a").unwrap();
         assert!(o.need([a.as_str(), c.as_str()]) && !o.need([b.as_str()]));
         crate::deps::remove_tree(&dir).unwrap();
     }

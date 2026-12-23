@@ -211,7 +211,7 @@ impl Deps {
                 .args(["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false"])
                 .args(args)
                 // A manifest comes from an agent: no transports that run commands.
-                .env("GIT_ALLOW_PROTOCOL", "https:ssh")
+                .env("GIT_ALLOW_PROTOCOL", &self.config.git_protocols)
                 .env("GIT_TERMINAL_PROMPT", "0"))
         };
         git(&["init", "-q"])?;
@@ -349,6 +349,8 @@ impl Deps {
         fs::write(tmp.join("digests.json"), serde_json::to_vec(&digests)?)?;
         fs::rename(&into, tmp.join("packages"))?;
         remove_tree(&project)?;
+        // Used for a long time without another look.
+        run(Command::new("sync").arg("-f").arg(&tmp))?;
         fs::rename(&tmp, dir)?;
         Ok(())
     }

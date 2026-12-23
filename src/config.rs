@@ -34,9 +34,14 @@ pub struct Config {
     /// Whether `lake update` may reach the network. It runs the project's own code there.
     #[serde(default)]
     pub network_for_update: bool,
-    /// Whether results found with a saved elaboration state are shared with other workspaces.
-    #[serde(default = "yes")]
+    /// Whether results found with a saved elaboration state are shared with other workspaces. They
+    /// can differ from those of a whole run if commands communicate through references in memory.
+    #[serde(default)]
     pub share_incremental: bool,
+    /// How dependencies may be fetched. With `https:ssh`, also with the server's SSH keys, and what
+    /// they give access to is then available to every pod.
+    #[serde(default = "default_protocols")]
+    pub git_protocols: String,
     #[serde(default = "default_results")]
     pub results_gb: u64,
     #[serde(default = "default_snapshots")]
@@ -46,6 +51,9 @@ pub struct Config {
     pub keep_days: u64,
 }
 
+fn default_protocols() -> String {
+    "https".into()
+}
 fn default_job_memory() -> u64 {
     1500
 }
@@ -57,9 +65,6 @@ fn default_snapshots() -> u64 {
 }
 fn default_days() -> u64 {
     14
-}
-fn yes() -> bool {
-    true
 }
 
 fn default_system() -> Vec<String> {

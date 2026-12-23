@@ -2,13 +2,14 @@
 //! server, relays input and output, and applies the changes the command made to project files.
 
 use crate::net::{Stream, PING};
+use crate::safefs;
 use crate::wire::{self, Change, Entry, Extra, Hello, Kind, Source, Tree};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -136,19 +137,24 @@ pub fn run(tool: &str, mut args: Vec<String>) -> Result<i32> {
     h.scanned = scanned as u64;
     h.sources = held_sources(&root);
     h.argv = std::iter::once(tool.to_string()).chain(args).collect();
+    // Others may be secrets, so they are named one by one.
+    let more = std::env::var("LBS_ENV").unwrap_or_default();
     h.env = std::env::vars()
         .filter(|(k, _)| {
-            (k.starts_with("LEAN_") || k.starts_with("LAKE_")) && !k.contains("KEY") && !k.contains("TOKEN")
+            let common =
+                (k.starts_with("LEAN_") || k.starts_with("LAKE_")) && !k.contains("KEY") && !k.contains("TOKEN");
+            common || more.split(',').any(|m| m == k)
         })
-        .filter(|(k, _)| !matches!(k.as_str(), "LEAN_SYSROOT" | "LAKE_HOME" | "LAKE" | "LEAN" | "LEAN_PATH"))
+        .filter(|(k, _)| !matches!(k.as_str(), "LEAN_SYSROOT" | "LAKE_HOME" | "LAKE" | "LEAN"))
         .collect();
 
-    for _ in 0..3 {
+    for tries in 1..=10 {
         if let Some(code) = attempt(&s, &h, &root, &tree)? {
             index.save(&root);
             return Ok(code);
         }
         // The project was edited while it was sent.
+        std::thread::sleep(std::time::Duration::from_millis(50 * tries));
         h.scanned = nanos(SystemTime::now()) as u64;
         tree = index.scan(&root)?;
         h.tree = wire::tree_digest(&tree);
@@ -171,7 +177,9 @@ fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree) -> Result<Option<i
         });
     }
     let lost = "the connection to the server was lost; the command was stopped";
-    let mut started = false;
+    let mut announced = Announced::Nothing;
+    let mut contents = vec![];
+    let mut incomplete = false;
     loop {
         let (kind, data) = wire::recv(&mut stream).context(lost)?;
         match kind {
@@ -194,17 +202,34 @@ fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree) -> Result<Option<i
             Kind::Stderr => {
                 let _ = std::io::stderr().write_all(&data);
             }
-            Kind::File => apply(root, tree, wire::from_json(&data)?)?,
-            Kind::Source => store_source(root, wire::from_json(&data)?)?,
+            Kind::File => announced = Announced::Change(wire::from_json(&data)?),
+            Kind::Source => announced = Announced::Source(wire::from_json(&data)?),
+            Kind::Data => contents.extend(wire::unpack(&data)?),
             Kind::Exit => {
-                return Ok(Some(i32::from_be_bytes(data[..4].try_into()?)));
+                let code = i32::from_be_bytes(data[..4].try_into()?);
+                return Ok(Some(if incomplete && code == 0 { TROUBLE } else { code }));
             }
             _ => bail!("unexpected {kind:?} from the server"),
         }
-        if !started && matches!(kind, Kind::TreeKnown | Kind::NeedBlobs) {
-            started = true;
-            pump_stdin(writer.clone());
+        // Not earlier: if files changed while they were sent, the input is needed for another attempt.
+        if kind == Kind::TreeKnown {
+            pump_stdin(writer.clone(), reads_input(&h.argv));
         }
+        match &announced {
+            Announced::Change(change) if contents.len() as u64 >= change.size => {
+                // One file that cannot be written should not cost the others.
+                if let Err(e) = apply(root, change, &contents) {
+                    eprintln!("lean-build-server: could not write {}: {e:#}", change.path);
+                    incomplete = true;
+                }
+            }
+            Announced::Source(source) if contents.len() as u64 >= source.files.iter().map(|f| f.1).sum() => {
+                store_source(root, source, &contents)?
+            }
+            _ => continue,
+        }
+        announced = Announced::Nothing;
+        contents.clear();
     }
 }
 
@@ -253,7 +278,8 @@ fn extra_files(args: &[String], cwd: &Path, root: &Path, projectless: bool) -> R
     for a in args {
         let Ok(path) = fs::canonicalize(cwd.join(a)) else { continue };
         let outside = projectless || !path.starts_with(root) || path.starts_with(root.join(".lake"));
-        if !path.is_file() || !outside || path.starts_with(root.join(".lake/packages")) {
+        let system = ["/usr", "/bin", "/etc", "/lib", "/nix"].iter().any(|d| path.starts_with(d));
+        if !path.is_file() || !outside || system || path.starts_with(root.join(".lake/packages")) {
             continue;
         }
         // The path as the command will use it, so that messages name it the same way.
@@ -433,8 +459,33 @@ fn send_blobs(writer: &Mutex<Stream>, root: &Path, tree: &Tree, wanted: Vec<Stri
     wire::send(&mut *writer.lock().unwrap(), Kind::BlobsDone, &[])
 }
 
-fn pump_stdin(writer: Arc<Mutex<Stream>>) {
+/// What the contents that arrive belong to.
+enum Announced {
+    Nothing,
+    Change(Change),
+    Source(Source),
+}
+
+/// Whether a command may read its input. Others must leave it alone, as in
+/// `while read f; do lake env lean $f; done`.
+fn reads_input(argv: &[String]) -> bool {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let lean = |args: &[&str]| args.is_empty() || args.iter().any(|a| matches!(*a, "--stdin" | "--run" | "-r"));
+    match words[..] {
+        ["lean", ref args @ ..] | ["lake", "env", "lean", ref args @ ..] => lean(args),
+        ["lake", ref args @ ..] => {
+            args.iter().any(|a| matches!(*a, "env" | "exe" | "exec" | "run" | "script" | "lean"))
+        }
+        _ => true,
+    }
+}
+
+fn pump_stdin(writer: Arc<Mutex<Stream>>, wanted: bool) {
     std::thread::spawn(move || {
+        if !wanted {
+            let _ = wire::send(&mut *writer.lock().unwrap(), Kind::StdinEof, &[]);
+            return;
+        }
         let mut buf = [0u8; 65536];
         loop {
             let n = match std::io::stdin().read(&mut buf) {
@@ -451,41 +502,43 @@ fn pump_stdin(writer: Arc<Mutex<Stream>>) {
 }
 
 /// Applies a change the command made, unless the file was edited here in the meantime.
-fn apply(root: &Path, tree: &Tree, change: Change) -> Result<()> {
-    wire::relative_parts(&change.path)?;
+fn apply(root: &Path, change: &Change, data: &[u8]) -> Result<()> {
+    let parts = wire::relative_parts(&change.path)?;
     let path = root.join(&change.path);
-    let now = current(&path);
-    if now == change.after {
+    // Something put here instead of a directory is the user's as well, and links are not followed.
+    let blocked = (1..parts.len()).any(|n| {
+        let above = fs::symlink_metadata(root.join(parts[..n].join("/")));
+        above.is_ok_and(|m| !m.is_dir())
+    });
+    let now = if blocked { None } else { current(&path) };
+    if !blocked && now == change.after {
         return Ok(());
     }
-    if now != change.before || tree.get(&change.path) != change.before.as_ref() {
+    if now != change.before || (blocked && change.after.is_some()) {
         eprintln!("lean-build-server: {} was changed here and by the command; kept the version here", change.path);
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    match change.after {
-        None => fs::remove_file(&path)?,
-        Some(Entry::Link { target }) => {
-            let _ = fs::remove_file(&path);
-            symlink(target, &path)?;
-        }
+    match &change.after {
+        None => safefs::remove(root, &change.path),
+        Some(Entry::Link { target }) => safefs::link(root, &change.path, target),
         Some(Entry::File { exec, .. }) => {
-            let tmp = path.with_file_name(format!(".lbs-{}", std::process::id()));
-            fs::write(&tmp, &change.data)?;
-            let mode = fs::metadata(&path).map_or(0o644, |m| m.permissions().mode() & 0o666);
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { mode | 0o111 } else { mode }))?;
-            fs::rename(&tmp, &path)?;
+            let mode = fs::symlink_metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.permissions().mode() & 0o666);
+            safefs::write(root, &change.path, data, *exec)?;
+            if let Some(mode) = mode {
+                fs::set_permissions(&path, fs::Permissions::from_mode(if *exec { mode | 0o111 } else { mode }))?;
+            }
+            Ok(())
         }
     }
-    Ok(())
 }
 
 fn current(path: &Path) -> Option<Entry> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.is_symlink() {
         return Some(Entry::Link { target: fs::read_link(path).ok()?.to_str()?.into() });
+    }
+    if !meta.is_file() {
+        return None;
     }
     let hash = blake3::hash(&fs::read(path).ok()?).to_hex().to_string();
     Some(Entry::File { hash, exec: meta.permissions().mode() & 0o100 != 0 })
@@ -508,11 +561,13 @@ fn held_sources(root: &Path) -> BTreeMap<String, String> {
     out
 }
 
-fn store_source(root: &Path, source: Source) -> Result<()> {
+fn store_source(root: &Path, source: &Source, mut contents: &[u8]) -> Result<()> {
     wire::relative_parts(&source.package)?;
     let packages = root.join(".lake/packages");
     let tmp = packages.join(format!(".{}-{}", source.package, std::process::id()));
-    for (path, data) in &source.files {
+    for (path, size) in &source.files {
+        let (data, rest) = contents.split_at(*size as usize);
+        contents = rest;
         wire::relative_parts(path)?;
         let to = tmp.join(path);
         fs::create_dir_all(to.parent().unwrap())?;

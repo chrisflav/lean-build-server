@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
@@ -42,6 +43,26 @@ impl Stream {
         }
     }
 
+    fn fd(&self) -> RawFd {
+        match self {
+            Stream::Unix(s) => s.as_raw_fd(),
+            Stream::Tcp(s) => s.as_raw_fd(),
+        }
+    }
+
+    /// Lets writes take as long as the other side likes.
+    pub fn wait_for_reader(&self) -> io::Result<()> {
+        match self {
+            Stream::Unix(s) => s.set_write_timeout(None),
+            Stream::Tcp(s) => s.set_write_timeout(None),
+        }
+    }
+
+    /// Whether the other side is gone, even if there is something left to read.
+    pub fn hung_up(&self) -> bool {
+        hung_up(self.fd())
+    }
+
     pub fn try_clone(&self) -> io::Result<Stream> {
         Ok(match self {
             Stream::Unix(s) => Stream::Unix(s.try_clone()?),
@@ -77,6 +98,11 @@ impl Write for Stream {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+pub fn hung_up(fd: RawFd) -> bool {
+    let mut p = libc::pollfd { fd, events: libc::POLLRDHUP, revents: 0 };
+    unsafe { libc::poll(&mut p, 1, 0) > 0 && p.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0 }
 }
 
 pub enum Listener {

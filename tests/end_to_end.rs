@@ -27,6 +27,10 @@ struct Server {
 
 impl Server {
     fn start(remote: bool) -> Server {
+        Server::start_with(remote, |_| {})
+    }
+
+    fn start_with(remote: bool, prepare: impl Fn(&Path)) -> Server {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let dir = PathBuf::from(format!("{}/{}-{n}", env!("CARGO_TARGET_TMPDIR"), std::process::id()));
@@ -50,6 +54,7 @@ impl Server {
             toolchain()
         );
         fs::write(dir.join("config.toml"), config).unwrap();
+        prepare(&dir);
         let mut server = Server { child: Server::spawn(&dir), dir, address };
         server.wait();
         server
@@ -57,7 +62,9 @@ impl Server {
 
     fn spawn(dir: &Path) -> Child {
         let log = fs::File::options().create(true).append(true).open(dir.join("log")).unwrap();
-        Command::new(PROGRAM).arg("serve").arg(dir.join("config.toml")).stderr(log).spawn().unwrap()
+        let path = format!("{}:{}", dir.join("server-bin").display(), std::env::var("PATH").unwrap());
+        let mut c = Command::new(PROGRAM);
+        c.arg("serve").arg(dir.join("config.toml")).env("PATH", path).stderr(log).spawn().unwrap()
     }
 
     fn wait(&mut self) {
@@ -97,6 +104,14 @@ impl Server {
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         v[what].as_u64().unwrap()
+    }
+
+    fn wait_for(&self, what: &str, number: u64) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while self.count(what) < number {
+            assert!(Instant::now() < until, "{what} is {}: {}", self.count(what), self.log());
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     fn processes(&self, what: &str) -> usize {
@@ -531,13 +546,184 @@ fn two_agents_edit_the_same_file() {
             }
         }
     });
-    let last = 555;
+    // With idle cores, a state is saved in the end, and the last text is checked with it.
+    server.wait_for("states_saved", 1);
     for (i, pod) in pods.iter().enumerate() {
-        pod.write("T/B.lean", &text(last));
-        let (_, out) = pod.run("lake env lean T/B.lean 2>/dev/null");
-        assert_eq!(out, format!("\"top {last} {i}\"\n\"end {last} {i}\"\n"));
+        for last in [555, 556] {
+            pod.write("T/B.lean", &text(last));
+            let (_, out) = pod.run("lake env lean T/B.lean 2>/dev/null");
+            assert_eq!(out, format!("\"top {last} {i}\"\n\"end {last} {i}\"\n"));
+        }
     }
-    assert!(server.count("states_saved") > 0 && server.count("resumed") > 0, "states were not exercised");
+}
+
+#[test]
+fn a_failing_sandbox_is_not_a_result() {
+    // Fails once for a compile, which is told by its output directory.
+    let server = Server::start_with(false, |dir| {
+        fs::create_dir(dir.join("server-bin")).unwrap();
+        let mark = dir.join("failed-once");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in */lean/out*) [ -e {0} ] || {{ touch {0}; echo 'bwrap: Creating new namespace failed' >&2; exit 1; }};; esac\nexec /usr/bin/bwrap \"$@\"\n",
+            mark.display()
+        );
+        fs::write(dir.join("server-bin/bwrap"), script).unwrap();
+        assert!(Command::new("chmod").arg("+x").arg(dir.join("server-bin/bwrap")).status().unwrap().success());
+    });
+    let pod = server.pod("a");
+    assert_ne!(pod.run("lake build T.A").0, 0);
+    let (code, text) = pod.run("lake build T.A");
+    assert_eq!(code, 0, "{text}");
+}
+
+#[test]
+fn what_a_saved_state_depends_on() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    let slow = "#eval (IO.sleep 2500 : IO Unit)\n";
+    // A file read by an elaborator that comes from an import.
+    let load = "import Lean\nopen Lean Elab Command in\nelab \"load\" : command => do\n  logInfo (← IO.FS.readFile \"note.txt\")\n";
+    pod.write("T/A.lean", load);
+    pod.write("T/B.lean", &format!("import T.A\n{slow}load\n"));
+    pod.write("note.txt", "one");
+    assert_eq!(pod.run("lake build T.A").0, 0);
+    assert!(pod.run("lake env lean T/B.lean").1.contains("one"));
+    server.wait_for("states_saved", 1);
+    pod.write("note.txt", "two");
+    assert!(pod.run("lake env lean T/B.lean").1.contains("two"));
+    server.wait_for("states_saved", 2);
+    // An import found by a relative path.
+    pod.write("T/A.lean", "def msg := \"old\"\n");
+    pod.write("T/B.lean", &format!("import T.A\n{slow}#eval msg\n"));
+    let check = "lake build T.A >/dev/null; lake env bash -c 'LEAN_PATH=.lake/build/lib/lean lean T/B.lean'";
+    assert!(pod.run(check).1.contains("old"));
+    std::thread::sleep(Duration::from_secs(8));
+    pod.write("T/A.lean", "def msg := \"new\"\n");
+    assert!(pod.run(check).1.contains("new"));
+    // Memory shared by commands is not part of a state; results that may lack it are not shared.
+    let counter = "import Lean\nopen Lean Elab Command\ninitialize counter : IO.Ref Nat ← IO.mkRef 0\n\
+                   elab \"#bump\" : command => counter.modify (· + 1)\n\
+                   elab \"#count\" : command => do logInfo m!\"count = {← counter.get}\"\n";
+    let text = |end: &str| format!("import T.A\n#bump\n{slow}#count\n-- {end}\n#count\n");
+    pod.write("T/A.lean", counter);
+    pod.write("T/B.lean", &text("one"));
+    assert_eq!(pod.run("lake build T.B").0, 0);
+    pod.write("T/B.lean", &text("two"));
+    let saved = server.count("states_saved");
+    assert_eq!(pod.run("lake build T.B").0, 0);
+    server.wait_for("states_saved", saved + 1);
+    pod.write("T/B.lean", &text("three"));
+    assert_eq!(pod.run("lake build T.B").0, 0);
+    let other = server.pod("b");
+    other.write("T/A.lean", counter);
+    other.write("T/B.lean", &text("three"));
+    let (_, out) = other.run("lake build T.B");
+    assert!(out.contains("count = 1") && !out.contains("count = 0"), "{out}");
+}
+
+#[test]
+fn nothing_blocks_a_checkout_or_the_server() {
+    let server = Server::start(false);
+    let pods = [server.pod("a"), server.pod("b"), server.pod("c")];
+    // Programs that run as a job and call Lake themselves, as many as there are places.
+    let nested = "def main : IO UInt32 := do\n  IO.sleep 1500\n  return (← (← IO.Process.spawn { cmd := \"lake\", args := #[\"build\", \"T\"] }).wait)\n";
+    std::thread::scope(|s| {
+        for (i, pod) in pods.iter().enumerate() {
+            pod.write("gen.lean", nested);
+            pod.write("T/A.lean", &format!("def a := 1\n-- {i}\n"));
+            s.spawn(move || assert_eq!(pod.run("timeout 40 lake env lean --run gen.lean").0, 0));
+        }
+    });
+    // A long check that uses a saved state, and a build of its import meanwhile.
+    let pod = &pods[0];
+    pod.write("T/B.lean", "import T.A\n#eval (IO.sleep 2500 : IO Unit)\n#eval a\n");
+    assert_eq!(pod.run("lake build T.A && lake env lean T/B.lean").0, 0);
+    server.wait_for("states_saved", 1);
+    pod.write(
+        "T/B.lean",
+        "import T.A\n#eval (IO.sleep 2500 : IO Unit)\n#eval a\n#eval (IO.sleep 12000 : IO Unit)\n#eval a\n",
+    );
+    std::thread::scope(|s| {
+        let check = s.spawn(|| pod.run("lake env lean T/B.lean"));
+        std::thread::sleep(Duration::from_millis(3000));
+        pod.write("T/A.lean", "def a := 7\n");
+        let start = Instant::now();
+        assert_eq!(pod.run("lake build T.A").0, 0);
+        assert!(start.elapsed() < Duration::from_secs(6), "{:?}", start.elapsed());
+        // It goes on with the imports it began with.
+        assert_eq!(check.join().unwrap(), (0, "1\n1\n".into()));
+    });
+    assert_eq!(server.count("resumed"), 1);
+    // Nothing is left of commands that are over.
+    let open = || {
+        let count = |what: &str| fs::read_dir(format!("/proc/{}/{what}", server.child.id())).unwrap().count();
+        (count("task"), count("fd"))
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    let before = open();
+    assert_eq!(pod.run("for i in $(seq 15); do lake env true || exit 1; done").0, 0);
+    std::thread::sleep(Duration::from_secs(1));
+    let after = open();
+    // Each connection also has a thread that sleeps until its next ping.
+    assert!(after.1 <= before.1 + 5 && after.0 <= before.0 + 25, "{before:?} {after:?}");
+    std::thread::sleep(Duration::from_secs(10));
+    assert!(open().0 <= before.0 + 3, "{before:?} {:?}", open());
+    // A client that goes away although nobody reads its input.
+    let (code, _) = pod.run("head -c 5000000 /dev/zero | timeout 2 lake env sleep 7391");
+    assert_eq!(code, 124);
+    let until = Instant::now() + Duration::from_secs(5);
+    while server.processes("sleep 7391") > 0 {
+        assert!(Instant::now() < until, "still running");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn files_change_places() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    let read = |p: &str| fs::read_to_string(pod.dir.join(p)).unwrap_or_default();
+    // A file becomes a directory, a large file comes along, and the other way round.
+    pod.write("New", "");
+    let script =
+        "lake env sh -c 'rm New; mkdir New; echo x > New/a; head -c 90000000 /dev/urandom > big; echo y > small'";
+    let (code, text) = pod.run(&format!("{script}; sha256sum < big > here; lake env sha256sum big"));
+    assert_eq!((code, read("New/a"), read("small")), (0, "x\n".into(), "y\n".into()), "{text}");
+    assert!(text.starts_with(read("here").split(' ').next().unwrap()), "{text}");
+    assert_eq!(
+        pod.run("rm big; mkdir -p d/e; echo > d/e/x; lake env true; rm -r d; echo f > d; lake env cat d").1,
+        "f\n"
+    );
+    // A link in the pod is not followed out of the project.
+    let script = "mkdir /tmp/outside; ln -s /tmp/outside data; lake env sh -c 'rm data; mkdir data; echo x > data/x'; ls /tmp/outside";
+    assert_eq!(pod.run(script), (0, String::new()));
+    assert_eq!(read("data/x"), "x\n");
+    // Directories nobody may enter.
+    assert_eq!(pod.run("lake env sh -c 'mkdir q; chmod 0 q'; lake env true && lake env true").0, 0);
+    // Another command ends while one is still writing.
+    let write = "lake env sh -c 'echo first > out; sleep 3; echo second >> out'";
+    let (code, text) = pod.run(&format!("({write}) & sleep 1.5; lake env true; wait"));
+    assert_eq!((code, read("out")), (0, "first\nsecond\n".into()), "{text}");
+}
+
+#[test]
+fn input_and_surroundings() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    let out = |script: &str| pod.run(&format!("{script} 2>/dev/null"));
+    assert_eq!(out("lake build").0, 0);
+    // Files are edited while they are sent, and the input still arrives.
+    let edits = "(for i in $(seq 40); do echo \"-- $i\" > T/X.lean; sleep 0.02; done) &";
+    assert_eq!(
+        out(&format!("head -c 40000000 /dev/urandom > big; {edits} echo '#eval 6*7' | lake env lean --stdin")).1,
+        "42\n"
+    );
+    assert_eq!(out("rm big; wait; printf 'T/A.lean\\nT/B.lean\\n' > list; while read f; do lake env lean $f; echo $f; done < list").1.matches("T/").count(), 2);
+    assert_eq!(out("lake env /usr/bin/env true").0, 0);
+    assert_eq!(out(&format!("cd / && lake -d {ROOT} build T.A")).0, 0);
+    assert_eq!(out(&format!("mkdir -p /tmp/x && cd /tmp/x && lake -d {ROOT} build T.A")).0, 0);
+    assert_eq!(out("LEAN_PATH=$PWD/.lake/build/lib/lean lean T/B.lean").0, 0);
+    assert_eq!(out("FOO=1 LBS_ENV=BAR,FOO lake env printenv FOO").1, "1\n");
 }
 
 #[test]
