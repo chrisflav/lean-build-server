@@ -227,6 +227,10 @@ impl Workspace {
                 state.note(path.clone(), version);
                 continue;
             }
+            // Whatever was sent is outdated here too, and so is what was sent for the paths above.
+            for (i, _) in path.match_indices('/') {
+                state.sent.remove(&path[..i]);
+            }
             state.sent.remove(path);
             state.tree.remove(path);
             let meta = match entry {
