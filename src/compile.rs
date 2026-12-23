@@ -31,10 +31,12 @@ pub struct Cmd {
     pub toolchain: Arc<Toolchain>,
     pub weights: HashMap<String, f64>,
     pub over: AtomicBool,
-    /// Whether the files it changed are known.
+    /// Whether the files it changed are noted.
     pub settled: AtomicBool,
     /// Setup files of compiles that went well, which nobody needs any more.
     pub done_with: Mutex<Vec<String>>,
+    /// What to tell the user when it is over.
+    pub notes: Mutex<Vec<&'static str>>,
 }
 
 #[derive(Default)]
@@ -230,6 +232,9 @@ impl Compiler {
         let _ = stream.read(&mut [0u8; 1]);
         permit.unwatch();
         permit.record(true);
+        if permit.was_evicted() {
+            cmd.notes.lock().unwrap().push(KILLED.trim_end());
+        }
         drop(permit);
         if let Some(plan) = check {
             if !cmd.over.load(Ordering::SeqCst) {
@@ -849,7 +854,7 @@ impl Compiler {
         let data = &self.config.data_dir;
         let mut used = HashSet::new();
         for w in list(&data.join("workspaces")) {
-            crate::objects::links(&w.join("project/.lake"), &mut used);
+            crate::objects::links(&w.join("project"), &mut used);
         }
         let mut results = vec![];
         for dir in list(&data.join("results")).iter().flat_map(|d| list(d)) {
@@ -945,8 +950,13 @@ impl Compiler {
             inputs.extend(rel.map(|rel| (rel, digest)));
         }
         if plan.sight != Sight::Declared {
+            let source = plan.source.strip_prefix(&format!("{}/", cmd.view.root));
+            // Files that this command or another one changed are not noted yet.
+            if !cmd.workspace.unchanged(false, source).ok()? {
+                return None;
+            }
             let mut tree = cmd.workspace.lock().tree.clone();
-            if let Some(rel) = plan.source.strip_prefix(&format!("{}/", cmd.view.root)) {
+            if let Some(rel) = source {
                 tree.remove(rel);
             }
             h.update(wire::tree_digest(&tree).as_bytes());
@@ -1005,7 +1015,7 @@ impl Compiler {
         let Some(permit) = self.scheduler.acquire(request, &stale) else { return Ok(()) };
         let scratch = self.scratch()?;
         let began = SystemTime::now();
-        let before = cmd.workspace.look();
+        let before = cmd.workspace.digest();
         let ran = self.save_run(cmd, plan, &scratch, &permit);
         permit.record(ran.as_ref().is_ok_and(|r| r.code.is_some()));
         drop(permit);
@@ -1015,7 +1025,7 @@ impl Compiler {
         }
         match (before, self.fits(cmd, plan, &dir)) {
             (before, Some((fits, _, latest)))
-                if latest < began && (plan.sight == Sight::Declared || before == cmd.workspace.look()) =>
+                if latest < began && (plan.sight == Sight::Declared || before == cmd.workspace.digest()) =>
             {
                 fs::write(dir.join("fits"), fits)?;
                 let to = self.state_dir(cmd, &plan.slot);

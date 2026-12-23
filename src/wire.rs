@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Mutex;
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 const MAX_FRAME: usize = 1 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,12 +35,16 @@ pub enum Kind {
     Exec,
     /// A part of the contents that the last `File` or `Source` announced.
     Data,
+    /// The server asks whether everything before this arrived, and the client answers with the same.
+    Confirm,
+    /// The first frame of a connection, which is short: version and token.
+    Greeting,
 }
 
 impl Kind {
     fn from(byte: u8) -> Result<Kind> {
         use Kind::*;
-        const ALL: [Kind; 18] = [
+        const ALL: [Kind; 20] = [
             Hello,
             Manifest,
             Blob,
@@ -59,6 +63,8 @@ impl Kind {
             Fail,
             Exec,
             Data,
+            Confirm,
+            Greeting,
         ];
         ALL.get((byte as usize).wrapping_sub(1)).copied().with_context(|| format!("unknown frame kind {byte}"))
     }
@@ -82,10 +88,14 @@ pub fn send(w: &mut impl Write, kind: Kind, data: &[u8]) -> Result<()> {
 }
 
 pub fn recv(r: &mut impl Read) -> Result<(Kind, Vec<u8>)> {
+    recv_up_to(r, MAX_FRAME)
+}
+
+pub fn recv_up_to(r: &mut impl Read, max: usize) -> Result<(Kind, Vec<u8>)> {
     let mut head = [0u8; 5];
     r.read_exact(&mut head)?;
     let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-    if len > MAX_FRAME {
+    if len > max {
         bail!("frame of {len} bytes");
     }
     let mut data = vec![0; len];
@@ -123,9 +133,13 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Hello {
+pub struct Greeting {
     pub version: u32,
     pub token: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Hello {
     /// Asks for the server's counters instead of a command.
     #[serde(default)]
     pub status: bool,
@@ -167,8 +181,15 @@ pub struct Extra {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub enum Entry {
-    File { hash: String, exec: bool },
-    Link { target: String },
+    File {
+        hash: String,
+        exec: bool,
+    },
+    Link {
+        target: String,
+    },
+    /// An empty directory.
+    Dir,
 }
 
 /// Project files by path relative to the root.
@@ -176,11 +197,13 @@ pub type Tree = BTreeMap<String, Entry>;
 
 pub fn tree_digest(tree: &Tree) -> String {
     let mut h = blake3::Hasher::new();
+    let empty = String::new();
     for (path, entry) in tree {
         let (tag, value) = match entry {
             Entry::File { hash, exec: false } => (b"f", hash),
             Entry::File { hash, exec: true } => (b"x", hash),
             Entry::Link { target } => (b"l", target),
+            Entry::Dir => (b"d", &empty),
         };
         for part in [path.as_bytes(), tag, value.as_bytes()] {
             h.update(&(part.len() as u64).to_le_bytes());

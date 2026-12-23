@@ -1,6 +1,7 @@
 //! The server's copy of one checkout.
 
 use crate::deps::{copy_tree, remove_tree, Package};
+use crate::objects::Objects;
 use crate::safefs;
 use crate::wire::{self, Change, Entry, Tree};
 use anyhow::{bail, Context, Result};
@@ -23,6 +24,9 @@ pub struct Workspace {
     scanned: Mutex<u64>,
     /// Held to replace or take a saved state.
     states: Mutex<()>,
+    /// Held while a client is told of changes, so that each change starts from what the one before
+    /// left in the checkout.
+    reporting: Mutex<()>,
 }
 
 /// Counts a command for as long as it runs.
@@ -54,7 +58,7 @@ fn stamp(m: &fs::Metadata) -> Stamp {
 
 impl Workspace {
     pub fn open(dir: PathBuf, id: String) -> Result<Workspace> {
-        fs::create_dir_all(dir.join("project/.lake/packages"))?;
+        fs::create_dir_all(dir.join("project"))?;
         fs::create_dir_all(dir.join("state"))?;
         let state = fs::read(dir.join("state.json")).ok().and_then(|d| serde_json::from_slice(&d).ok());
         let state = state.unwrap_or_default();
@@ -65,6 +69,7 @@ impl Workspace {
             active: AtomicUsize::new(0),
             scanned: Mutex::default(),
             states: Mutex::default(),
+            reporting: Mutex::default(),
         })
     }
 
@@ -77,8 +82,12 @@ impl Workspace {
         self.active.load(Ordering::SeqCst) <= 1
     }
 
+    pub fn reporting(&self) -> MutexGuard<'_, ()> {
+        self.reporting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Digest of the project's files, to notice changes.
-    pub fn look(&self) -> String {
+    pub fn digest(&self) -> String {
         wire::tree_digest(&self.lock().tree)
     }
 
@@ -108,26 +117,8 @@ impl Workspace {
         }
         // A command may have put links here, which must not lead the server elsewhere.
         safefs::directory(&self.project(), ".lake/packages")?;
-        let root = self.project();
         let mut seen = BTreeSet::new();
-        let mut todo = vec![(root.clone(), String::new())];
-        while let Some((dir, prefix)) = todo.pop() {
-            for item in safefs::entries(&dir)? {
-                let Some(name) = item.file_name().to_str().map(String::from) else { continue };
-                let rel = format!("{prefix}{name}");
-                if rel == ".lake" {
-                    continue;
-                }
-                let meta = item.metadata()?;
-                if meta.is_dir() {
-                    todo.push((item.path(), rel + "/"));
-                } else if state.tree.contains_key(&rel) && state.stamps.get(&rel) == Some(&stamp(&meta)) {
-                    seen.insert(rel);
-                } else {
-                    fs::remove_file(item.path())?;
-                }
-            }
-        }
+        prune(state, &self.project(), "", &mut seen)?;
         state.tree.retain(|p, _| seen.contains(p));
         state.stamps.retain(|p, _| seen.contains(p));
         Ok(active)
@@ -172,6 +163,13 @@ impl Workspace {
         let first = !std::mem::replace(&mut state.synced, true);
         for path in gone {
             safefs::remove(&root, &path)?;
+            // Without the directories that became empty by this.
+            let above = path.match_indices('/').map(|(i, _)| &path[..i]).collect::<Vec<_>>();
+            for dir in above.into_iter().rev().filter(|d| !tree.contains_key(*d)) {
+                if fs::remove_dir(root.join(dir)).is_err() {
+                    break;
+                }
+            }
             state.tree.remove(&path);
             state.stamps.remove(&path);
         }
@@ -179,7 +177,18 @@ impl Workspace {
             state.tree.remove(path);
             match entry {
                 Entry::File { hash, exec } => {
-                    safefs::write(&root, path, &blobs.get(hash)?, *exec)?;
+                    let data = blobs.get(hash)?;
+                    let mode = fs::symlink_metadata(root.join(path)).map_or(0, |m| m.permissions().mode());
+                    let same = (mode & 0o100 != 0) == *exec && safefs::read(&root, path).is_ok_and(|d| d == data);
+                    // A command may have it open and go on writing.
+                    if !same {
+                        safefs::write(&root, path, &data, *exec)?;
+                    }
+                }
+                Entry::Dir => {
+                    safefs::directory(&root, path)?;
+                    state.tree.insert(path.clone(), Entry::Dir);
+                    continue;
                 }
                 Entry::Link { target } => safefs::link(&root, path, target)?,
             }
@@ -193,59 +202,115 @@ impl Workspace {
         self.save(state)
     }
 
-    /// Finds the project files that commands changed since the last look.
-    pub fn changes(&self, projectless: bool) -> Result<Vec<(Change, Vec<u8>)>> {
-        let mut state = self.lock();
-        let root = self.project();
+    /// The files and empty directories that are not as noted, and the ones that are gone.
+    #[allow(clippy::type_complexity)]
+    fn look(&self, state: &State, projectless: bool) -> Result<(Vec<(String, fs::Metadata)>, Vec<String>)> {
         let mut seen = BTreeSet::new();
-        let mut out = vec![];
-        let mut todo = vec![(root.clone(), String::new())];
+        let mut new = vec![];
+        let mut todo = vec![(self.project(), String::new())];
         while let Some((dir, prefix)) = todo.pop() {
-            for item in safefs::entries(&dir)? {
+            let items = match safefs::entries(&dir) {
+                // Commands may still be running.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                items => items?,
+            };
+            if let (true, Some(rel)) = (items.is_empty(), prefix.strip_suffix('/')) {
+                let Ok(meta) = fs::symlink_metadata(&dir) else { continue };
+                if state.tree.get(rel) != Some(&Entry::Dir) {
+                    new.push((rel.to_string(), meta));
+                }
+                seen.insert(rel.to_string());
+            }
+            for item in items {
                 let Some(name) = item.file_name().to_str().map(String::from) else { continue };
                 let skip = name == ".lake" || (name == ".git" && !projectless) || name.starts_with(".lbs-tmp-");
-                if skip {
+                let Ok(meta) = item.metadata() else { continue };
+                if skip || in_store(&item.path(), &meta) {
                     continue;
                 }
                 let rel = format!("{prefix}{name}");
-                let Ok(meta) = item.metadata() else { continue };
                 if meta.is_dir() {
                     todo.push((item.path(), rel + "/"));
                     continue;
                 }
-                seen.insert(rel.clone());
-                if state.stamps.get(&rel) == Some(&stamp(&meta)) {
-                    continue;
+                if state.stamps.get(&rel) != Some(&stamp(&meta)) {
+                    new.push((rel.clone(), meta));
                 }
-                let (after, data) = if meta.is_symlink() {
-                    let target = fs::read_link(item.path())?.to_string_lossy().into_owned();
-                    (Entry::Link { target }, vec![])
-                } else if meta.is_file() {
-                    let Ok(data) = safefs::read(&root, &rel) else { continue };
-                    let exec = meta.permissions().mode() & 0o100 != 0;
-                    (Entry::File { hash: blake3::hash(&data).to_hex().to_string(), exec }, data)
-                } else {
-                    continue;
-                };
-                state.stamps.insert(rel.clone(), stamp(&meta));
-                let before = state.tree.insert(rel.clone(), after.clone());
-                if before.as_ref() != Some(&after) {
-                    out.push((Change { path: rel, before, after: Some(after), size: data.len() as u64 }, data));
-                }
+                seen.insert(rel);
             }
         }
-        let gone: Vec<String> = state.tree.keys().filter(|p| !seen.contains(*p)).cloned().collect();
+        let gone = state.tree.keys().filter(|p| !seen.contains(*p)).cloned().collect();
+        Ok((new, gone))
+    }
+
+    /// Whether the files are the noted ones, not counting `except`.
+    pub fn unchanged(&self, projectless: bool, except: Option<&str>) -> Result<bool> {
+        let (new, gone) = self.look(&self.lock(), projectless)?;
+        Ok(new.iter().map(|n| &n.0).chain(&gone).all(|p| Some(p.as_str()) == except))
+    }
+
+    /// Finds the project files that commands changed and no client is known to have. They stay
+    /// noted as they were until `delivered`: if this client goes away, another one is told.
+    pub fn changes(&self, projectless: bool) -> Result<Vec<Found>> {
+        let mut state = self.lock();
+        let root = self.project();
+        let mut out = vec![];
+        let (new, gone) = self.look(&state, projectless)?;
+        for (path, meta) in new {
+            let (after, data) = if meta.is_dir() {
+                (Entry::Dir, vec![])
+            } else if meta.is_symlink() {
+                let Ok(target) = fs::read_link(root.join(&path)) else { continue };
+                (Entry::Link { target: target.to_string_lossy().into_owned() }, vec![])
+            } else if meta.is_file() {
+                let Ok(data) = safefs::read(&root, &path) else { continue };
+                let exec = meta.permissions().mode() & 0o100 != 0;
+                (Entry::File { hash: blake3::hash(&data).to_hex().to_string(), exec }, data)
+            } else {
+                continue;
+            };
+            let before = state.tree.get(&path).cloned();
+            let stamp = (!meta.is_dir()).then(|| stamp(&meta));
+            if before.as_ref() == Some(&after) {
+                state.stamps.extend(stamp.map(|s| (path, s)));
+                continue;
+            }
+            let change = Change { path, before, after: Some(after), size: data.len() as u64 };
+            out.push(Found { change, data, stamp });
+        }
+        let mut dirs = BTreeSet::new();
         for path in gone {
-            state.stamps.remove(&path);
-            let before = state.tree.remove(&path);
-            out.push((Change { path, before, after: None, size: 0 }, vec![]));
+            let above = path.match_indices('/').map(|(i, _)| path[..i].to_string());
+            dirs.extend(above.filter(|d| fs::symlink_metadata(root.join(d)).is_err()));
+            let before = state.tree.get(&path).cloned();
+            out.push(Found { change: Change { path, before, after: None, size: 0 }, data: vec![], stamp: None });
         }
-        if !out.is_empty() {
-            self.save(&state)?;
+        for path in dirs {
+            let change = Change { path, before: Some(Entry::Dir), after: None, size: 0 };
+            out.push(Found { change, data: vec![], stamp: None });
         }
-        // Deletions first: a directory may have taken the place of a file.
-        out.sort_by_key(|(c, _)| c.after.is_some());
+        // Deletions first, as a directory may have taken the place of a file, and from the inside out.
+        out.sort_by_key(|f| {
+            let c = &f.change;
+            (c.after.is_some(), c.before == Some(Entry::Dir), std::cmp::Reverse(c.path.len()))
+        });
         Ok(out)
+    }
+
+    /// Notes changes that a client has now.
+    pub fn delivered(&self, found: Vec<Found>) -> Result<()> {
+        let mut state = self.lock();
+        for Found { change, stamp, .. } in found {
+            match stamp {
+                Some(s) => state.stamps.insert(change.path.clone(), s),
+                None => state.stamps.remove(&change.path),
+            };
+            match change.after {
+                Some(entry) => state.tree.insert(change.path, entry),
+                None => state.tree.remove(&change.path),
+            };
+        }
+        self.save(&state)
     }
 
     /// Checks out the dependencies that are not mounted, and drops the ones no longer used.
@@ -282,6 +347,50 @@ impl Workspace {
     }
 }
 
+/// A change to a project file, with the new contents.
+pub struct Found {
+    pub change: Change,
+    pub data: Vec<u8>,
+    stamp: Option<Stamp>,
+}
+
+/// Whether this is a build file: a link that means nothing in the pod.
+fn in_store(path: &Path, meta: &fs::Metadata) -> bool {
+    meta.is_symlink() && fs::read_link(path).is_ok_and(|t| Objects::linked(&t).is_some())
+}
+
+/// Deletes what is not noted as the client's, except build files, and collects the rest. Tells
+/// whether the directory is empty now.
+fn prune(state: &State, dir: &Path, prefix: &str, seen: &mut BTreeSet<String>) -> Result<bool> {
+    let mut empty = true;
+    for item in safefs::entries(dir)? {
+        let rel = item.file_name().to_str().map(|name| format!("{prefix}{name}"));
+        let Some(rel) = rel.filter(|r| r != ".lake") else {
+            empty = false;
+            continue;
+        };
+        let meta = item.metadata()?;
+        if meta.is_dir() {
+            if !prune(state, &item.path(), &format!("{rel}/"), seen)? {
+                empty = false;
+            } else if state.tree.get(&rel) == Some(&Entry::Dir) {
+                empty = false;
+                seen.insert(rel);
+            } else {
+                fs::remove_dir(item.path())?;
+            }
+        } else if state.tree.contains_key(&rel) && state.stamps.get(&rel) == Some(&stamp(&meta)) {
+            empty = false;
+            seen.insert(rel);
+        } else if in_store(&item.path(), &meta) {
+            empty = false;
+        } else {
+            fs::remove_file(item.path())?;
+        }
+    }
+    Ok(empty)
+}
+
 fn clear(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => remove_tree(path),
@@ -314,7 +423,13 @@ impl Blobs {
     pub fn get(&self, hash: &str) -> Result<Vec<u8>> {
         let path = self.path(hash);
         crate::deps::touch(&path);
-        fs::read(&path).map_err(|_| anyhow::anyhow!(wire::CHANGED))
+        let data = fs::read(&path).map_err(|_| anyhow::anyhow!(wire::CHANGED))?;
+        if blake3::hash(&data).to_hex().as_str() != hash {
+            // A crash of the machine may leave this. It is asked for again.
+            fs::remove_file(&path)?;
+            bail!(wire::CHANGED);
+        }
+        Ok(data)
     }
 
     pub fn put(&self, data: &[u8]) -> Result<()> {
@@ -435,7 +550,7 @@ mod tests {
         // Nor does a build directory that is a link.
         let precious = dir.join("precious/packages/p");
         fs::create_dir_all(&precious).unwrap();
-        fs::remove_dir_all(w.project().join(".lake")).unwrap();
+        let _ = fs::remove_dir_all(w.project().join(".lake"));
         std::os::unix::fs::symlink(dir.join("precious"), w.project().join(".lake")).unwrap();
         w.install(&mut w.lock(), &[], &BTreeMap::from([("p".to_string(), PathBuf::new())])).unwrap();
         assert!(precious.is_dir() && w.project().join(".lake/packages/p").is_dir());

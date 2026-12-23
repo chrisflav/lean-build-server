@@ -707,6 +707,64 @@ fn files_change_places() {
 }
 
 #[test]
+fn files_of_a_command_reach_the_checkout_whoever_is_told() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    assert_eq!(pod.run("lake env true").0, 0);
+    let has = |p: &str| pod.dir.join(p).exists();
+    // The other command's client is stopped while it receives them.
+    let write = "lake env sh -c 'echo x > small; head -c 400000000 /dev/zero > large; sleep 9'";
+    let (code, text) = pod.run(&format!("({write}) & sleep 4; timeout 1.5 lake env true; wait %1"));
+    assert_eq!((code, has("small")), (0, true), "{text}");
+    assert_eq!(fs::metadata(pod.dir.join("large")).unwrap().len(), 400_000_000);
+    pod.run("rm large");
+    // Or its output is closed.
+    let script = "for t in 1 2 3 4 5 6; do (lake env sh -c \"echo > o$t; sleep 1.2\") & sleep 0.6; \
+                  lake env seq 3000 2>/dev/null | sh -c 'exec <&-; sleep 1'; wait; ls o$t; done";
+    assert_eq!(pod.run(script).1.lines().count(), 6);
+    // One that waits for its output to be read keeps nobody.
+    let script = "(lake env sh -c 'echo 1 > p; seq 200000' | (sleep 8; wc -l > lines)) & sleep 2; \
+                  timeout 5 lake env sh -c 'echo 2 > q'; echo $?; wait; cat p q lines";
+    let (_, text) = pod.run(script);
+    assert_eq!(text, "0\n1\n2\n200000\n");
+}
+
+#[test]
+fn directories_and_links() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    let is_dir = |p: &str| pod.dir.join(p).is_dir();
+    // Empty directories, in both directions.
+    assert_eq!(pod.run("mkdir -p out/deep; lake env sh -c 'echo x > out/deep/x; mkdir -p new/er'").0, 0);
+    assert_eq!(fs::read_to_string(pod.dir.join("out/deep/x")).unwrap(), "x\n");
+    assert!(is_dir("new/er"));
+    assert_eq!(pod.run("lake env sh -c 'rm -r out; rmdir new/er'").0, 0);
+    assert!(!is_dir("out") && is_dir("new") && !is_dir("new/er"));
+    assert_eq!(pod.run("rmdir new; lake env ls -d new out 2>/dev/null").1, "");
+    assert_eq!(pod.run("mkdir -p a/b; echo > a/b/c; lake env true; rm -r a; lake env ls -d a 2>/dev/null").1, "");
+    // A build directory moved elsewhere by a command.
+    let script = "rm -rf .lake; mkdir /tmp/y; ln -s /tmp/y .lake";
+    pod.run(&format!("lake env bash -c '{script}'"));
+    assert_eq!(pod.run("lake build T.A").0, 0);
+    // Files that the same command changed before a check with a saved state.
+    let load = "import Lean\nopen Lean Elab Command in\nelab \"load\" : command => do\n  logInfo (← IO.FS.readFile \"note.txt\")\n";
+    pod.write("T/A.lean", load);
+    pod.write("T/B.lean", "import T.A\n#eval (IO.sleep 2500 : IO Unit)\nload\n");
+    pod.write("note.txt", "one");
+    assert!(pod.run("lake build T.A > /dev/null; lake env lean T/B.lean").1.contains("one"));
+    server.wait_for("states_saved", 1);
+    let (_, text) = pod.run("lake env bash -c 'echo -n two > note.txt; lean T/B.lean'");
+    assert!(text.contains("two"), "{text}");
+    // A build directory with another name: nothing in it is a link into the store for the pod.
+    let other = server.pod("b");
+    let config = fs::read_to_string(other.dir.join("lakefile.toml")).unwrap();
+    other.write("lakefile.toml", &format!("buildDir = \"made\"\n{config}"));
+    assert_eq!(other.run("lake build T").0, 0);
+    let (code, text) = other.run("find . -xtype l; lake env lean T/B.lean; lake build --no-build T");
+    assert!(code == 0 && !text.contains("made/"), "{text}");
+}
+
+#[test]
 fn input_and_surroundings() {
     let server = Server::start(false);
     let pod = server.pod("a");

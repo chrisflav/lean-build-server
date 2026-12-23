@@ -3,7 +3,7 @@
 
 use crate::net::{Stream, PING};
 use crate::safefs;
-use crate::wire::{self, Change, Entry, Extra, Hello, Kind, Source, Tree};
+use crate::wire::{self, Change, Entry, Extra, Greeting, Hello, Kind, Source, Tree};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,7 +58,11 @@ fn connect(s: &Settings) -> Result<Stream> {
     let mut told = false;
     loop {
         match Stream::connect(address) {
-            Ok(stream) => return Ok(stream),
+            Ok(mut stream) => {
+                let greeting = Greeting { version: wire::VERSION, token: s.token.clone().unwrap_or_default() };
+                wire::send(&mut stream, Kind::Greeting, &serde_json::to_vec(&greeting)?)?;
+                return Ok(stream);
+            }
             Err(e) if Instant::now() < until => {
                 if !told {
                     eprintln!("lean-build-server: waiting for the server at {address} ({e})");
@@ -87,8 +91,6 @@ pub fn status() -> Result<i32> {
 
 fn hello(s: &Settings, status: bool) -> Hello {
     Hello {
-        version: wire::VERSION,
-        token: s.token.clone().unwrap_or_default(),
         status,
         workspace: String::new(),
         root: String::new(),
@@ -205,6 +207,11 @@ fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree) -> Result<Option<i
             Kind::File => announced = Announced::Change(wire::from_json(&data)?),
             Kind::Source => announced = Announced::Source(wire::from_json(&data)?),
             Kind::Data => contents.extend(wire::unpack(&data)?),
+            // Everything before this is applied.
+            Kind::Confirm => {
+                wire::send(&mut *writer.lock().unwrap(), Kind::Confirm, &[])?;
+                continue;
+            }
             Kind::Exit => {
                 let code = i32::from_be_bytes(data[..4].try_into()?);
                 return Ok(Some(if incomplete && code == 0 { TROUBLE } else { code }));
@@ -381,8 +388,10 @@ impl Index {
         let now = nanos(SystemTime::now());
         let mut todo = vec![(root.to_path_buf(), String::new())];
         while let Some((dir, prefix)) = todo.pop() {
+            let mut empty = true;
             for item in fs::read_dir(&dir).with_context(|| dir.display().to_string())? {
                 let item = item?;
+                empty = false;
                 let name = item.file_name();
                 let Some(name) = name.to_str() else { continue };
                 if matches!(name, ".git" | ".lake") || name.starts_with(".lbs-") {
@@ -432,6 +441,9 @@ impl Index {
                         MAX_BYTES >> 20
                     );
                 }
+            }
+            if let (true, Some(rel)) = (empty, prefix.strip_suffix('/')) {
+                tree.insert(rel.to_string(), Entry::Dir);
             }
         }
         self.changed |= files != self.files;
@@ -511,7 +523,10 @@ fn apply(root: &Path, change: &Change, data: &[u8]) -> Result<()> {
         above.is_ok_and(|m| !m.is_dir())
     });
     let now = if blocked { None } else { current(&path) };
-    if !blocked && now == change.after {
+    // A directory that is no longer empty is no news either.
+    let dir = !blocked && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+    let kept = dir && now.is_none() && change.before == Some(Entry::Dir) && change.after.is_none();
+    if !blocked && now == change.after || kept || (dir && change.after == Some(Entry::Dir)) {
         return Ok(());
     }
     if now != change.before || (blocked && change.after.is_some()) {
@@ -521,6 +536,7 @@ fn apply(root: &Path, change: &Change, data: &[u8]) -> Result<()> {
     match &change.after {
         None => safefs::remove(root, &change.path),
         Some(Entry::Link { target }) => safefs::link(root, &change.path, target),
+        Some(Entry::Dir) => safefs::directory(root, &change.path).map(drop),
         Some(Entry::File { exec, .. }) => {
             let mode = fs::symlink_metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.permissions().mode() & 0o666);
             safefs::write(root, &change.path, data, *exec)?;
@@ -536,6 +552,9 @@ fn current(path: &Path) -> Option<Entry> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.is_symlink() {
         return Some(Entry::Link { target: fs::read_link(path).ok()?.to_str()?.into() });
+    }
+    if meta.is_dir() {
+        return fs::read_dir(path).ok()?.next().is_none().then_some(Entry::Dir);
     }
     if !meta.is_file() {
         return None;

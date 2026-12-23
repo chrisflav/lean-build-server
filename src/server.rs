@@ -6,7 +6,7 @@ use crate::deps::{self, Deps};
 use crate::net::{Listener, Stream, PING};
 use crate::objects::Objects;
 use crate::sandbox::{Bwrap, Sight, View, SOCKET, STATE, TOOLCHAIN};
-use crate::wire::{self, Entry, Hello, Kind, Source, Tree};
+use crate::wire::{self, Entry, Greeting, Hello, Kind, Source, Tree};
 use crate::workspace::{self, Active, Blobs, Workspace};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -17,7 +17,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::TrySendError;
+use std::sync::mpsc::{Receiver, Sender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -113,20 +113,26 @@ impl Server {
     }
 
     fn session(&self, stream: &mut Stream, writer: &Writer) -> Result<()> {
-        let (kind, data) = wire::recv(stream)?;
-        if kind != Kind::Hello {
-            bail!("not a build server client");
+        // Short, so that strangers cannot make the server keep much.
+        let (kind, data) = wire::recv_up_to(stream, 4096).context("not a build server client of this version")?;
+        if kind != Kind::Greeting {
+            bail!("not a build server client of this version");
         }
-        let hello: Hello = wire::from_json(&data)?;
+        let greeting: Greeting = serde_json::from_slice(&data)?;
         if let Some(token) = &self.token {
             // Comparing hashes takes the same time wherever they differ.
-            if blake3::hash(token.as_bytes()) != blake3::hash(hello.token.as_bytes()) {
+            if blake3::hash(token.as_bytes()) != blake3::hash(greeting.token.as_bytes()) {
                 bail!("the token is wrong");
             }
         }
-        if hello.version != wire::VERSION {
-            bail!("the client speaks protocol {}, the server {}", hello.version, wire::VERSION);
+        if greeting.version != wire::VERSION {
+            bail!("the client speaks protocol {}, the server {}", greeting.version, wire::VERSION);
         }
+        let (kind, data) = wire::recv(stream)?;
+        if kind != Kind::Hello {
+            bail!("unexpected {kind:?} from the client");
+        }
+        let hello: Hello = wire::from_json(&data)?;
         if hello.status {
             let text = serde_json::to_vec_pretty(&self.status())?;
             wire::send(&mut *writer.lock().unwrap(), Kind::Stdout, &text)?;
@@ -215,7 +221,6 @@ impl Server {
 
         let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
         let cache = program == "lake" && matches!(words[..], ["exe" | "exec", "cache", "get" | "get!" | "get-", ..]);
-        let mut changes = vec![];
         let code = if cache && mounted.contains_key("mathlib") {
             say(writer, "Mathlib is already compiled on the build server; there is nothing to download");
             0
@@ -258,24 +263,24 @@ impl Server {
                 over: AtomicBool::new(false),
                 settled: AtomicBool::new(false),
                 done_with: Mutex::default(),
+                notes: Mutex::default(),
             });
-            let code = self.execute(stream, writer, &hello, &cmd, &scratch.0, network);
+            let (confirm, confirmed) = std::sync::mpsc::channel();
+            let code = self.execute(stream, writer, &hello, &cmd, &scratch.0, network, confirm);
             cmd.over.store(true, Ordering::SeqCst);
             if let Err(e) = self.compiler.tidy(&cmd) {
                 eprintln!("{}: tidying up: {e:#}", workspace.id);
             }
             match code? {
                 Some(code) => {
-                    changes = workspace.changes(hello.projectless)?;
+                    cmd.notes.lock().unwrap().iter().for_each(|n| say(writer, n));
+                    report(writer, &confirmed, &workspace, hello.projectless)?;
                     cmd.settled.store(true, Ordering::SeqCst);
                     code
                 }
                 None => return Ok(()),
             }
         };
-        for (change, data) in changes {
-            wire::send_with_data(writer, Kind::File, &change, &data)?;
-        }
         if hello.want_sources && !hello.projectless {
             for p in &all {
                 if hello.sources.get(&p.name).is_none_or(|r| *r != p.rev && r != "own") {
@@ -345,6 +350,7 @@ impl Server {
     }
 
     /// Runs the command. `None` if the client went away.
+    #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
         stream: &mut Stream,
@@ -353,6 +359,7 @@ impl Server {
         cmd: &Arc<Cmd>,
         scratch: &Path,
         network: bool,
+        confirm: Sender<()>,
     ) -> Result<Option<i32>> {
         let socket = scratch.join("sock");
         // Socket paths are limited to 107 bytes, so by way of the open directory.
@@ -441,6 +448,7 @@ impl Server {
                         }
                     }
                     Ok((Kind::StdinEof, _)) => to_input = None,
+                    Ok((Kind::Confirm, _)) => drop(confirm.send(())),
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -532,6 +540,27 @@ impl Server {
         let states = list(data.join("workspaces")).into_iter().flat_map(|w| list(w.join("state"))).collect();
         shrink(states, "fits", self.config.snapshots_gb << 30)
     }
+}
+
+/// Sends the files that changed in the project, and notes them once the client has them. Until
+/// then another command's client may be told of them.
+fn report(writer: &Writer, confirmed: &Receiver<()>, workspace: &Workspace, projectless: bool) -> Result<()> {
+    if workspace.unchanged(projectless, None)? {
+        return Ok(());
+    }
+    let confirm = || {
+        wire::send(&mut *writer.lock().unwrap(), Kind::Confirm, &[])?;
+        confirmed.recv().context("the client went away")
+    };
+    // First its output has to be read, which may take long. Others need not wait for that.
+    confirm()?;
+    let _turn = workspace.reporting();
+    let found = workspace.changes(projectless)?;
+    for f in &found {
+        wire::send_with_data(writer, Kind::File, &f.change, &f.data)?;
+    }
+    confirm()?;
+    workspace.delivered(found)
 }
 
 /// Ends the thread that serves a command's compiles, however the command ended.

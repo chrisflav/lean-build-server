@@ -136,11 +136,17 @@ pub fn list(root: &Path, rel: &str) -> Vec<String> {
     names.filter_map(|e| e.file_name().into_string().ok()).collect()
 }
 
+/// Removes a file or an empty directory, if there is one.
 pub fn remove(root: &Path, rel: &str) -> Result<()> {
     let (dir, name) = match parent(root, rel, false) {
         Ok(found) => found,
         Err(_) => return Ok(()),
     };
-    unsafe { libc::unlinkat(dir.as_raw_fd(), c(name)?.as_ptr(), 0) };
+    let name = c(name)?;
+    unsafe {
+        if libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) < 0 {
+            libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
+        }
+    }
     Ok(())
 }
