@@ -902,6 +902,62 @@ fn a_saved_state_knows_the_tracked_files() {
 }
 
 #[test]
+fn a_file_may_use_more_memory_alone() {
+    let limits = |alone: u32| {
+        move |dir: &Path| {
+            let file = dir.join("config.toml");
+            let config = fs::read_to_string(&file).unwrap();
+            let config = config.replace(
+                "memory_mb = 6000",
+                &format!("memory_mb = 500\nalone_memory_mb = {alone}\ndefault_job_memory_mb = 100"),
+            );
+            fs::write(file, config).unwrap();
+        }
+    };
+    // About 800 MB for a while.
+    let large = "def fill : IO Unit := do\n  let a := Array.replicate 100000000 (← IO.monoMsNow)\n  IO.sleep 1500\n  \
+                 IO.println a.size\n#eval fill\n";
+    let server = Server::start_with(false, limits(2000));
+    let pod = server.pod("a");
+    // Next to another one it is too much, and comes to its end afterwards.
+    pod.write("T/A.lean", large);
+    pod.write("T/D.lean", "#eval (IO.sleep 4000 : IO Unit)\n");
+    let (code, text) = pod.run("lake build T.D T.A");
+    assert!(code == 0 && text.contains("100000000"), "{text}");
+    // Saving states in the background may be stopped too, which costs nobody anything.
+    let stops = |server: &Server| server.log().matches("stopping build:").count();
+    let before = stops(&server);
+    assert!(before > 0, "{}", server.log());
+    // From now on it is known to need the place for itself.
+    pod.write("T/A.lean", &format!("{large}#eval 1\n"));
+    pod.write("T/D.lean", "#eval (IO.sleep 3000 : IO Unit)\n");
+    let (code, text) = pod.run("lake build T.D T.A && lake env lean T/A.lean");
+    assert!(code == 0 && text.matches("100000000").count() == 2, "{text}");
+    assert_eq!(stops(&server), before, "{}", server.log());
+    // Beyond the limit for one alone, trying again would not help.
+    let server = Server::start_with(false, limits(600));
+    let pod = server.pod("a");
+    pod.write("T/A.lean", large);
+    for script in ["lake build T.A", "lake env lean T/A.lean"] {
+        let (code, text) = pod.run(script);
+        assert!(code != 0 && text.contains("this file alone needs more memory"), "{text}");
+    }
+    assert_eq!(stops(&server), 1, "{}", server.log());
+}
+
+#[test]
+fn a_setup_file_may_still_be_written() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    // As when another `lake build` in this checkout has just begun to write it.
+    let script = "lake build T.A > /dev/null; s=$(find .lake/build -name \"A.setup.json\"); cp $s /tmp/whole; \
+                  (sleep 1; cat /tmp/whole > $s) & head -c 20 $s > /tmp/part; cat /tmp/part > $s; \
+                  lean T/A.lean -o $PWD/.lake/A.olean --setup $s --json; code=$?; wait; exit $code";
+    let (code, text) = pod.run(&format!("lake env bash -c '{script}'"));
+    assert_eq!(code, 0, "{text}");
+}
+
+#[test]
 fn input_and_surroundings() {
     let server = Server::start(false);
     let pod = server.pod("a");

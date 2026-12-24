@@ -50,10 +50,17 @@ struct Running {
     pid: Option<u32>,
     now_mb: u64,
     peak_mb: u64,
-    evicted: Arc<AtomicBool>,
+    evicted: Arc<Evicted>,
     /// How many requests below this job wait or run. Meanwhile it only waits for them, and its
     /// place is theirs.
     lent: usize,
+}
+
+/// Whether a job was stopped, and whether it was too large even alone.
+#[derive(Default)]
+pub struct Evicted {
+    stopped: AtomicBool,
+    alone: AtomicBool,
 }
 
 #[derive(Default)]
@@ -67,6 +74,8 @@ struct State {
 pub struct Scheduler {
     cores: usize,
     memory_mb: u64,
+    /// The limit for a job that runs alone.
+    alone_mb: u64,
     default_mb: u64,
     file: PathBuf,
     state: Mutex<State>,
@@ -79,7 +88,7 @@ pub struct Permit {
     scheduler: Arc<Scheduler>,
     id: u64,
     pub threads: usize,
-    pub evicted: Arc<AtomicBool>,
+    evicted: Arc<Evicted>,
 }
 
 pub struct Lent {
@@ -102,11 +111,12 @@ impl Drop for Lent {
 const PATIENCE: Duration = Duration::from_secs(20);
 
 impl Scheduler {
-    pub fn new(cores: usize, memory_mb: u64, default_mb: u64, file: PathBuf) -> Arc<Scheduler> {
+    pub fn new(cores: usize, memory_mb: u64, alone_mb: u64, default_mb: u64, file: PathBuf) -> Arc<Scheduler> {
         let history = std::fs::read(&file).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
         let s = Arc::new(Scheduler {
             cores,
             memory_mb,
+            alone_mb: alone_mb.max(memory_mb),
             default_mb,
             file,
             state: Mutex::new(State { history, ..State::default() }),
@@ -154,7 +164,7 @@ impl Scheduler {
                 let free = self.cores.saturating_sub(state.running.values().filter(|r| r.lent == 0).count() + 1);
                 // Lean checks the proofs of one file in parallel, so idle cores are worth lending.
                 let threads = (1 + free / (state.waiting.len() + 1)).clamp(1, 8);
-                let evicted = Arc::new(AtomicBool::new(false));
+                let evicted = Arc::new(Evicted::default());
                 state.running.insert(
                     id,
                     Running {
@@ -195,7 +205,7 @@ impl Scheduler {
     fn make_room(state: &State) {
         for r in state.running.values().filter(|r| r.request.class == Class::Spare) {
             if let Some(pid) = r.pid {
-                if !r.evicted.swap(true, Ordering::SeqCst) {
+                if !r.evicted.stopped.swap(true, Ordering::SeqCst) {
                     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
                 }
             }
@@ -235,7 +245,8 @@ impl Scheduler {
         None
     }
 
-    /// Measures the running jobs, and stops the youngest if together they exceed the budget.
+    /// Measures the running jobs, and stops the youngest if together they exceed the budget. A
+    /// job that runs alone has a larger one, or some files could never be compiled.
     fn watch(&self) {
         let pids: Vec<(u64, u32)> = {
             let state = self.state.lock().unwrap();
@@ -251,7 +262,8 @@ impl Scheduler {
                 total += mb;
             }
         }
-        if total > self.memory_mb {
+        let alone = state.running.values().filter(|r| r.lent == 0).count() <= 1;
+        if total > if alone { self.alone_mb } else { self.memory_mb } {
             // Builds are repeated, a check would have to be repeated by whoever asked for it.
             let youngest = state
                 .running
@@ -259,7 +271,8 @@ impl Scheduler {
                 .filter(|r| r.pid.is_some())
                 .max_by_key(|r| (r.lent == 0, r.request.class, r.started));
             if let Some(r) = youngest {
-                if !r.evicted.swap(true, Ordering::SeqCst) {
+                if !r.evicted.stopped.swap(true, Ordering::SeqCst) {
+                    r.evicted.alone.store(alone, Ordering::SeqCst);
                     let pid = r.pid.unwrap();
                     eprintln!("over budget at {total} MB: stopping {} at {} MB", r.request.name, r.now_mb);
                     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
@@ -316,7 +329,12 @@ impl Permit {
     }
 
     pub fn was_evicted(&self) -> bool {
-        self.evicted.load(Ordering::SeqCst)
+        self.evicted.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Whether it was stopped although no other job ran, so that another attempt is of no use.
+    pub fn is_too_large(&self) -> bool {
+        self.evicted.alone.load(Ordering::SeqCst)
     }
 
     /// Records what the job needed. `whole` is false if part of its work was skipped.
@@ -324,8 +342,8 @@ impl Permit {
         let mut state = self.scheduler.state.lock().unwrap();
         let Some(r) = state.running.get(&self.id) else { return };
         let (name, seconds) = (r.request.name.clone(), r.started.elapsed().as_secs_f64());
-        // An evicted job would have grown further.
-        let peak = if self.was_evicted() { r.peak_mb * 3 / 2 } else { r.peak_mb };
+        // An evicted job would have grown further, one that had just begun by much more.
+        let peak = if self.was_evicted() { (r.peak_mb * 3 / 2).max(self.scheduler.default_mb) } else { r.peak_mb };
         let past = state.history.entry(name).or_default();
         if peak > 0 && (whole || self.was_evicted()) {
             past.peaks.push(peak + peak / 10);
@@ -357,7 +375,7 @@ mod tests {
     }
 
     fn scheduler(cores: usize) -> Arc<Scheduler> {
-        Scheduler::new(cores, 1000, 100, PathBuf::from("/nonexistent/history"))
+        Scheduler::new(cores, 1000, 1000, 100, PathBuf::from("/nonexistent/history"))
     }
 
     #[test]

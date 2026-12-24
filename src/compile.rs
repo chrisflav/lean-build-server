@@ -129,7 +129,13 @@ fn reads_files(text: &str) -> bool {
 impl Compiler {
     pub fn new(config: Arc<Config>, objects: Arc<Objects>) -> Compiler {
         let history = config.data_dir.join("history.json");
-        let scheduler = Scheduler::new(config.cores, config.memory_mb, config.default_job_memory_mb, history);
+        let scheduler = Scheduler::new(
+            config.cores,
+            config.memory_mb,
+            config.alone_memory_mb,
+            config.default_job_memory_mb,
+            history,
+        );
         Compiler {
             config,
             scheduler,
@@ -233,7 +239,7 @@ impl Compiler {
         permit.unwatch();
         permit.record(true);
         if permit.was_evicted() {
-            cmd.notes.lock().unwrap().push(KILLED.trim_end());
+            cmd.notes.lock().unwrap().push(if permit.is_too_large() { TOO_LARGE } else { KILLED }.trim_end());
         }
         drop(permit);
         if let Some(plan) = check {
@@ -351,8 +357,16 @@ impl Compiler {
         if root != cmd.view.host {
             return Ok(None);
         }
-        let setup_text = safefs::read(&root, &setup_rel)?;
-        let setup: serde_json::Value = serde_json::from_slice(&setup_text).context("setup file")?;
+        // Another `lake build` in this checkout may be writing the same file at this moment.
+        let since = Instant::now();
+        let (setup_text, setup) = loop {
+            let text = safefs::read(&root, &setup_rel)?;
+            match serde_json::from_slice::<serde_json::Value>(&text) {
+                Ok(setup) => break (text, setup),
+                Err(_) if since.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => return Err(e).context("setup file"),
+            }
+        };
         let module = setup.get("name").and_then(|n| n.as_str()).unwrap_or(&source).to_string();
 
         let mut h = blake3::Hasher::new();
@@ -615,20 +629,20 @@ impl Compiler {
             if cancelled() {
                 bail!("cancelled");
             }
-            let evicted = permit.was_evicted();
+            let (evicted, too_large) = (permit.was_evicted(), permit.is_too_large());
             permit.record(!resumed && ran.code.is_some());
             drop(permit);
             let Some(code) = ran.code else {
                 attempts += 1;
                 self.counters.retried.fetch_add(1, Ordering::Relaxed);
-                if evicted && attempts < 4 {
+                if evicted && !too_large && attempts < 4 {
                     continue;
                 }
                 // Not a property of the inputs, so not to be remembered.
                 return Ok(Some(Arc::new(Outcome {
                     code: 137,
                     stdout: ran.stdout,
-                    stderr: ran.stderr + KILLED,
+                    stderr: ran.stderr + if too_large { TOO_LARGE } else { KILLED },
                     seconds: ran.seconds,
                     files: vec![],
                 })));
@@ -1158,6 +1172,7 @@ fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
 }
 
 const KILLED: &str = "lean was stopped, probably because all jobs together used too much memory\n";
+const TOO_LARGE: &str = "lean was stopped, because this file alone needs more memory than the build server allows\n";
 
 fn wanted_resources(text: &str) -> bool {
     let text = text.to_lowercase();

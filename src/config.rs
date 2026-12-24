@@ -19,6 +19,10 @@ pub struct Config {
     pub cores: usize,
     /// How much memory they may use together.
     pub memory_mb: u64,
+    /// How much one of them may use while no other runs. Some files need more than fits next to
+    /// others. By default no more than `memory_mb`.
+    #[serde(default)]
+    pub alone_memory_mb: u64,
     /// What `lean` may be expected to need the first time a module is compiled.
     #[serde(default = "default_job_memory")]
     pub default_job_memory_mb: u64,
