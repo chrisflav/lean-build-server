@@ -214,12 +214,13 @@ impl Compiler {
                 plan.sight = Sight::Check;
                 let ran = self.run(cmd, &plan, &scratch, Some(format!("--incr-load={STATE}/state")), &permit, &gone)?;
                 permit.record(false);
+                let stopped = if permit.is_too_large() { TOO_LARGE } else { KILLED };
                 drop(permit);
                 self.counters.resumed.fetch_add(1, Ordering::Relaxed);
                 wire::send(stream, Kind::Stdout, ran.stdout.as_bytes())?;
                 wire::send(stream, Kind::Stderr, ran.stderr.as_bytes())?;
                 if ran.code.is_none() {
-                    wire::send(stream, Kind::Stderr, KILLED.as_bytes())?;
+                    wire::send(stream, Kind::Stderr, stopped.as_bytes())?;
                 }
                 wire::send(stream, Kind::Exit, &ran.code.unwrap_or(137).to_be_bytes())?;
                 self.save_later(cmd, check.unwrap(), ran.seconds, true);
@@ -361,9 +362,10 @@ impl Compiler {
         let since = Instant::now();
         let (setup_text, setup) = loop {
             let text = safefs::read(&root, &setup_rel)?;
+            let waits = !cmd.over.load(Ordering::SeqCst) && since.elapsed() < Duration::from_secs(10);
             match serde_json::from_slice::<serde_json::Value>(&text) {
                 Ok(setup) => break (text, setup),
-                Err(_) if since.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) if waits => std::thread::sleep(Duration::from_millis(20)),
                 Err(e) => return Err(e).context("setup file"),
             }
         };
@@ -616,7 +618,8 @@ impl Compiler {
                 name: name.clone(),
                 class: Class::Build,
                 weight: cmd.weights.get(&plan.module).copied().unwrap_or(0.0),
-                memory_mb: self.scheduler.expected_mb(&name),
+                // Stopped twice, perhaps because of others: now it gets the whole budget.
+                memory_mb: self.scheduler.expected_mb(&name).max(if attempts < 2 { 0 } else { self.config.memory_mb }),
             };
             let cancelled = || job.waiting.load(Ordering::SeqCst) == 0;
             let permit = self.scheduler.acquire(request, &cancelled).context("cancelled")?;
@@ -737,6 +740,12 @@ impl Compiler {
         }
         let inside = |text: &str| moved(text, &cmd.view.root, &view.root);
         b.view(&view, plan.sight, Some((&inside(&plan.source), &copy)));
+        if plan.sight == Sight::Project && !plan.setup.0.is_empty() {
+            // Another `lake build` in this checkout may be writing this file, too.
+            let copy = scratch.0.join("setup.json");
+            fs::write(&copy, &plan.setup.1)?;
+            b.bind(false, &copy, &format!("{}/{}", view.root, plan.setup.0));
+        }
         b.bind(true, &out, OUT);
         fs::create_dir_all(scratch.0.join("state"))?;
         b.bind(state.is_none(), &scratch.0.join("state"), STATE);

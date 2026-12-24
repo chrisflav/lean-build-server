@@ -262,7 +262,8 @@ impl Scheduler {
                 total += mb;
             }
         }
-        let alone = state.running.values().filter(|r| r.lent == 0).count() <= 1;
+        // One without a process yet uses nothing, and could not be stopped in the place of the other.
+        let alone = state.running.values().filter(|r| r.lent == 0 && r.pid.is_some()).count() <= 1;
         if total > if alone { self.alone_mb } else { self.memory_mb } {
             // Builds are repeated, a check would have to be repeated by whoever asked for it.
             let youngest = state
@@ -272,7 +273,8 @@ impl Scheduler {
                 .max_by_key(|r| (r.lent == 0, r.request.class, r.started));
             if let Some(r) = youngest {
                 if !r.evicted.stopped.swap(true, Ordering::SeqCst) {
-                    r.evicted.alone.store(alone, Ordering::SeqCst);
+                    // Others that lent their place count towards the total.
+                    r.evicted.alone.store(alone && state.running.len() == 1, Ordering::SeqCst);
                     let pid = r.pid.unwrap();
                     eprintln!("over budget at {total} MB: stopping {} at {} MB", r.request.name, r.now_mb);
                     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
@@ -451,5 +453,26 @@ mod tests {
         });
         drop(big);
         assert!(s.acquire(request("a", 0.0, 1, false), &|| false).is_some());
+    }
+
+    #[test]
+    fn a_job_that_has_not_begun_costs_nobody_the_place() {
+        let s = Scheduler::new(4, 300, 1000, 50, PathBuf::from("/nonexistent/history"));
+        let large = s.acquire(request("a", 9.0, 50, true), &|| false).unwrap();
+        let young = s.acquire(request("a", 1.0, 50, false), &|| false).unwrap();
+        // `tail` holds a line until it is whole.
+        let script = "(head -c 400000000 /dev/zero; sleep 2) | tail -n 1 > /dev/null";
+        let mut child = std::process::Command::new("sh").args(["-c", script]).spawn().unwrap();
+        large.watch(child.id());
+        let until = Instant::now() + Duration::from_secs(10);
+        while s.state.lock().unwrap().running[&large.id].peak_mb < 350 {
+            assert!(Instant::now() < until && child.try_wait().unwrap().is_none(), "it never grew");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!large.was_evicted());
+        child.wait().unwrap();
+        large.unwatch();
+        drop(young);
     }
 }

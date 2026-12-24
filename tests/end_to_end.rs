@@ -901,23 +901,22 @@ fn a_saved_state_knows_the_tracked_files() {
     assert!(code == 0 && text.contains("T/C.lean"), "{text}");
 }
 
+/// 500 MB for all compiles together, and more for one alone.
+fn little_memory(alone: u32) -> impl Fn(&Path) {
+    move |dir: &Path| {
+        let file = dir.join("config.toml");
+        let config = fs::read_to_string(&file).unwrap();
+        let limits = format!("memory_mb = 500\nalone_memory_mb = {alone}\ndefault_job_memory_mb = 100");
+        fs::write(file, config.replace("memory_mb = 6000", &limits)).unwrap();
+    }
+}
+
 #[test]
 fn a_file_may_use_more_memory_alone() {
-    let limits = |alone: u32| {
-        move |dir: &Path| {
-            let file = dir.join("config.toml");
-            let config = fs::read_to_string(&file).unwrap();
-            let config = config.replace(
-                "memory_mb = 6000",
-                &format!("memory_mb = 500\nalone_memory_mb = {alone}\ndefault_job_memory_mb = 100"),
-            );
-            fs::write(file, config).unwrap();
-        }
-    };
     // About 800 MB for a while.
-    let large = "def fill : IO Unit := do\n  let a := Array.replicate 100000000 (← IO.monoMsNow)\n  IO.sleep 1500\n  \
-                 IO.println a.size\n#eval fill\n";
-    let server = Server::start_with(false, limits(2000));
+    let large = "def fill : IO Unit := do\n  let r ← IO.mkRef (Array.replicate 100000000 (← IO.monoMsNow))\n  \
+                 IO.sleep 1500\n  IO.println (← r.get).size\n#eval fill\n";
+    let server = Server::start_with(false, little_memory(2000));
     let pod = server.pod("a");
     // Next to another one it is too much, and comes to its end afterwards.
     pod.write("T/A.lean", large);
@@ -935,7 +934,7 @@ fn a_file_may_use_more_memory_alone() {
     assert!(code == 0 && text.matches("100000000").count() == 2, "{text}");
     assert_eq!(stops(&server), before, "{}", server.log());
     // Beyond the limit for one alone, trying again would not help.
-    let server = Server::start_with(false, limits(600));
+    let server = Server::start_with(false, little_memory(600));
     let pod = server.pod("a");
     pod.write("T/A.lean", large);
     for script in ["lake build T.A", "lake env lean T/A.lean"] {
@@ -946,6 +945,39 @@ fn a_file_may_use_more_memory_alone() {
 }
 
 #[test]
+fn a_small_file_next_to_one_whose_memory_goes_up_and_down() {
+    let server = Server::start_with(false, little_memory(1000));
+    let pod = server.pod("a");
+    let waves =
+        "for i in 1 2 3 4 5 6; do sleep 2; (head -c 600000000 /dev/zero; sleep 1) | tail -n 1 > /dev/null; done";
+    let large = format!(
+        "#eval show IO Unit from do\n  let o ← IO.Process.output {{ cmd := \"sh\", args := #[\"-c\", \"{waves}\"] }}\n  \
+         IO.println o.exitCode\n"
+    );
+    pod.write("T/A.lean", &(large + &"-- weight\n".repeat(2000)));
+    pod.write("T/E.lean", "#eval (IO.sleep 1000 : IO Unit)\n");
+    pod.write("T/D.lean", "import T.E\n#eval (IO.sleep 4000 : IO Unit)\n");
+    let (code, text) = pod.run("lake build T.A T.D");
+    assert_eq!(code, 0, "{text}{}", server.log());
+}
+
+#[test]
+fn a_resumed_check_says_that_it_is_too_large() {
+    let server = Server::start_with(false, little_memory(600));
+    let pod = server.pod("a");
+    let start = "#eval (IO.sleep 2500 : IO Unit)\n";
+    pod.write("T/A.lean", start);
+    assert_eq!(pod.run("lake env lean T/A.lean").0, 0);
+    server.wait_for("states_saved", 1);
+    let fill = "def fill : IO Unit := do\n  let r ← IO.mkRef (Array.replicate 100000000 (← IO.monoMsNow))\n  \
+                IO.sleep 1500\n  IO.println (← r.get).size\n#eval fill\n";
+    pod.write("T/A.lean", &format!("{start}{fill}"));
+    let (code, text) = pod.run("lake env lean T/A.lean");
+    assert!(code != 0 && text.contains("this file alone needs more memory"), "{text}");
+    assert_eq!(server.count("resumed"), 1);
+}
+
+#[test]
 fn a_setup_file_may_still_be_written() {
     let server = Server::start(false);
     let pod = server.pod("a");
@@ -953,6 +985,25 @@ fn a_setup_file_may_still_be_written() {
     let script = "lake build T.A > /dev/null; s=$(find .lake/build -name \"A.setup.json\"); cp $s /tmp/whole; \
                   (sleep 1; cat /tmp/whole > $s) & head -c 20 $s > /tmp/part; cat /tmp/part > $s; \
                   lean T/A.lean -o $PWD/.lake/A.olean --setup $s --json; code=$?; wait; exit $code";
+    let (code, text) = pod.run(&format!("lake env bash -c '{script}'"));
+    assert_eq!(code, 0, "{text}");
+}
+
+#[test]
+fn a_setup_file_written_again_while_a_compile_waits() {
+    let one_core = |dir: &Path| {
+        let file = dir.join("config.toml");
+        fs::write(&file, fs::read_to_string(&file).unwrap().replace("cores = 3", "cores = 1")).unwrap();
+    };
+    let server = Server::start_with(false, one_core);
+    let pod = server.pod("a");
+    // A module that may read the project's files is compiled in the checkout.
+    pod.write("note.txt", "x");
+    pod.write("T/A.lean", "def a := include_str \"../note.txt\"\n");
+    pod.write("T/D.lean", "#eval (IO.sleep 4000 : IO Unit)\n");
+    let script = "lake build T.A > /dev/null; s=$(find .lake/build -name \"A.setup.json\"); cp $s /tmp/whole; \
+                  lean T/D.lean & sleep 1; lean T/A.lean -o $PWD/.lake/A.olean --setup $s --json & a=$!; sleep 1; \
+                  head -c 20 /tmp/whole > $s; sleep 4; cat /tmp/whole > $s; wait $a; code=$?; wait; exit $code";
     let (code, text) = pod.run(&format!("lake env bash -c '{script}'"));
     assert_eq!(code, 0, "{text}");
 }
