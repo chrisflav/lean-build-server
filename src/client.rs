@@ -321,7 +321,10 @@ fn repository(root: &Path) -> Option<Vec<u8>> {
     };
     let files = git(&["ls-files", "--stage", "-z"])?;
     let commit = git(&["rev-parse", "--verify", "-q", "HEAD"]).unwrap_or_else(|| b"\n".to_vec());
-    Some([commit, files].concat())
+    // The server's stand-in knows only the usual kind of hashes, with 40 digits.
+    let first = files.split(|b| *b == b' ').nth(1);
+    let usual = matches!(commit.len(), 1 | 41) && first.is_none_or(|hash| hash.len() == 40);
+    Some([commit, files].concat()).filter(|r| usual && r.len() <= wire::MAX_REPOSITORY)
 }
 
 fn extra_files(args: &[String], cwd: &Path, root: &Path, projectless: bool) -> Result<Vec<Extra>> {

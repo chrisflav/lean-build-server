@@ -10,6 +10,8 @@ use std::sync::Mutex;
 
 pub const VERSION: u32 = 7;
 const MAX_FRAME: usize = 1 << 30;
+/// Of what is sent for `Hello::repository`: enough for several hundred thousand files.
+pub const MAX_REPOSITORY: usize = 32 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

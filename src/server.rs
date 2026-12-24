@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::deps::{self, Deps};
 use crate::net::{Listener, Stream, PING};
 use crate::objects::Objects;
-use crate::sandbox::{Bwrap, Sight, View, SOCKET, STATE, TOOLCHAIN};
+use crate::sandbox::{Bwrap, Repository, Sight, View, SOCKET, STATE, TOOLCHAIN};
 use crate::wire::{self, Entry, Greeting, Hello, Kind, Source, Tree};
 use crate::workspace::{self, Active, Blobs, Workspace};
 use anyhow::{bail, Context, Result};
@@ -19,7 +19,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How long Git may take to read the list of a project's files.
+const GIT_TIME: Duration = Duration::from_secs(10);
 
 struct Server {
     config: Arc<Config>,
@@ -99,27 +102,10 @@ type Writer = Arc<Mutex<Stream>>;
 /// How much of a command's input is under way.
 const INPUT_FRAMES: usize = 4;
 
-/// Makes a repository without contents that knows the commit and the tracked files.
-fn stand_in_repository(scratch: &Path, known: &[u8]) -> Result<PathBuf> {
-    let split = known.iter().position(|b| *b == b'\n').context("no line with the commit")?;
-    let (commit, files) = (std::str::from_utf8(&known[..split])?, &known[split + 1..]);
-    if !commit.is_empty() && !deps::is_revision(commit) {
-        bail!("unknown kind of commit {commit:?}");
-    }
-    let dir = scratch.join("git");
-    fs::create_dir_all(dir.join("objects"))?;
-    fs::create_dir_all(dir.join("refs"))?;
-    let head = if commit.is_empty() { "ref: refs/heads/main" } else { commit };
-    fs::write(dir.join("HEAD"), format!("{head}\n"))?;
-    let list = scratch.join("tracked");
-    fs::write(&list, files)?;
-    let mut git = Command::new("git");
-    git.args(["update-index", "-z", "--index-info"]).env("GIT_DIR", &dir).current_dir(scratch);
-    let out = git.stdin(fs::File::open(&list)?).output().context("cannot run git")?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(dir)
+/// Whether a list of tracked files is in Git's order. In any other, Git takes quadratic time to read it.
+fn in_order(files: &[u8]) -> bool {
+    let path = |entry: &[u8]| entry.iter().position(|b| *b == b'\t').map(|at| entry[at..].to_vec());
+    files.split(|b| *b == 0).filter_map(path).is_sorted()
 }
 
 fn say(writer: &Writer, text: &str) {
@@ -262,7 +248,18 @@ impl Server {
                 objects: self.compiler.objects.dir().to_path_buf(),
                 packages: mounted,
                 extra: BTreeMap::new(),
+                repository: None,
             };
+            // In the repository's own directory, such as that of the hooks, there would be nothing to start in.
+            let within = hello.cwd.starts_with(&format!("{}/.git/", hello.root));
+            if let Some(known) = repository.filter(|_| !within) {
+                match self.stand_in_repository(&known) {
+                    Ok(made) => view.repository = Some(Arc::new(made)),
+                    Err(e) => say(writer, &format!("Git does not work in this command: {e:#}")),
+                }
+                // A command may have put a link here, which must not lead bubblewrap elsewhere.
+                crate::safefs::directory(&workspace.project(), ".git")?;
+            }
             for (i, e) in hello.extra.iter().enumerate() {
                 // A program of the system, which the server has itself.
                 if !plain(&e.path) || taken(&e.path) {
@@ -281,14 +278,6 @@ impl Server {
                 }
             }
             let network = self.config.network_for_update && updating;
-            let git = repository.and_then(|r| {
-                let made = stand_in_repository(&scratch.0, &r);
-                made.map_err(|e| say(writer, &format!("Git does not work in this command: {e:#}"))).ok()
-            });
-            if git.is_some() {
-                // A command may have put a link here, which must not lead bubblewrap elsewhere.
-                crate::safefs::directory(&workspace.project(), ".git")?;
-            }
             let cmd = Arc::new(Cmd {
                 weights: self.weights(&tree, &workspace),
                 workspace: workspace.clone(),
@@ -301,7 +290,7 @@ impl Server {
                 notes: Mutex::default(),
             });
             let (confirm, confirmed) = std::sync::mpsc::channel();
-            let code = self.execute(stream, writer, &hello, &cmd, &scratch.0, git.as_deref(), network, confirm);
+            let code = self.execute(stream, writer, &hello, &cmd, &scratch.0, network, confirm);
             cmd.over.store(true, Ordering::SeqCst);
             if let Err(e) = self.compiler.tidy(&cmd) {
                 eprintln!("{}: tidying up: {e:#}", workspace.id);
@@ -341,6 +330,48 @@ impl Server {
             }
         }
         Ok(Some(self.blobs.get(hash)?))
+    }
+
+    /// Makes a repository without contents that knows the commit and the tracked files.
+    fn stand_in_repository(&self, known: &[u8]) -> Result<Repository> {
+        let split = known.iter().position(|b| *b == b'\n').context("no line with the commit")?;
+        let (commit, files) = (std::str::from_utf8(&known[..split])?, &known[split + 1..]);
+        if !commit.is_empty() && !deps::is_revision(commit) {
+            bail!("unknown kind of commit {commit:?}");
+        }
+        if known.len() > wire::MAX_REPOSITORY || !in_order(files) {
+            bail!("the list of tracked files is too long or not in order");
+        }
+        let made = Repository { dir: self.compiler.scratch()?, hash: blake3::hash(known).to_hex().to_string() };
+        let dir = made.dir.0.join("git");
+        fs::create_dir_all(dir.join("objects"))?;
+        fs::create_dir_all(dir.join("refs"))?;
+        let head = if commit.is_empty() { "ref: refs/heads/main" } else { commit };
+        fs::write(dir.join("HEAD"), format!("{head}\n"))?;
+        let list = made.dir.0.join("tracked");
+        fs::write(&list, files)?;
+        let mut git = Command::new("git");
+        git.args(["update-index", "-z", "--index-info"]).env("GIT_DIR", &dir).current_dir(&made.dir.0);
+        let mut child = git.stdin(fs::File::open(&list)?).stderr(Stdio::piped()).spawn().context("cannot run git")?;
+        // It runs outside of the sandbox, on what a client sent.
+        let until = Instant::now() + GIT_TIME;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() > until {
+                let _ = child.kill();
+                child.wait()?;
+                bail!("git took too long");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        if !status.success() {
+            let mut text = String::new();
+            let _ = child.stderr.take().unwrap().read_to_string(&mut text);
+            bail!("{}", text.trim());
+        }
+        Ok(made)
     }
 
     fn synchronize(
@@ -410,7 +441,6 @@ impl Server {
         hello: &Hello,
         cmd: &Arc<Cmd>,
         scratch: &Path,
-        git: Option<&Path>,
         network: bool,
         confirm: Sender<u64>,
     ) -> Result<Option<i32>> {
@@ -442,9 +472,6 @@ impl Server {
         let _end = End { cmd: cmd.clone(), dir };
         let mut b = Bwrap::new(&self.config, network);
         b.view(&cmd.view, Sight::Command, None);
-        if let Some(git) = git {
-            b.bind(false, git, &format!("{}/.git", hello.root));
-        }
         b.stand_in(&cmd.toolchain.dir, &self.program)?;
         b.bind(true, &socket, SOCKET);
         b.bind(false, &cmd.workspace.dir.join("state"), STATE);
