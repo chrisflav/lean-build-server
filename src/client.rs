@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -102,6 +103,7 @@ fn hello(s: &Settings, status: bool) -> Hello {
         projectless: false,
         extra: vec![],
         tree: String::new(),
+        repository: None,
         scanned: 0,
         sources: BTreeMap::new(),
         want_sources: s.sources.unwrap_or(true),
@@ -137,6 +139,8 @@ pub fn run(tool: &str, mut args: Vec<String>) -> Result<i32> {
     h.projectless = projectless;
     h.extra = extra_files(&args, &cwd, &root, projectless)?;
     h.tree = wire::tree_digest(&tree);
+    let mut repo = if projectless { None } else { repository(&root) };
+    h.repository = repo.as_deref().map(|r| blake3::hash(r).to_hex().to_string());
     h.scanned = scanned as u64;
     h.sources = held_sources(&root);
     h.argv = std::iter::once(tool.to_string()).chain(args).collect();
@@ -152,7 +156,7 @@ pub fn run(tool: &str, mut args: Vec<String>) -> Result<i32> {
         .collect();
 
     for tries in 1..=10 {
-        if let Some(code) = attempt(&s, &h, &root, &tree)? {
+        if let Some(code) = attempt(&s, &h, &root, &tree, repo.as_deref().unwrap_or_default())? {
             index.save(&root);
             return Ok(code);
         }
@@ -161,12 +165,14 @@ pub fn run(tool: &str, mut args: Vec<String>) -> Result<i32> {
         h.scanned = nanos(SystemTime::now()) as u64;
         tree = index.scan(&root)?;
         h.tree = wire::tree_digest(&tree);
+        repo = repository(&root);
+        h.repository = repo.as_deref().map(|r| blake3::hash(r).to_hex().to_string());
     }
     bail!("the files of this project keep changing while they are sent")
 }
 
 /// Runs the command once. `None` if a file changed before the server had it.
-fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree) -> Result<Option<i32>> {
+fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree, repository: &[u8]) -> Result<Option<i32>> {
     let mut stream = connect(s)?;
     wire::send_json(&mut stream, Kind::Hello, h)?;
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
@@ -196,6 +202,11 @@ fn attempt(s: &Settings, h: &Hello, root: &Path, tree: &Tree) -> Result<Option<i
             Kind::TreeKnown => {}
             Kind::NeedManifest => {
                 wire::send_json(&mut *writer.lock().unwrap(), Kind::Manifest, tree)?;
+                continue;
+            }
+            Kind::Repository => {
+                let data = lz4_flex::compress_prepend_size(repository);
+                wire::send(&mut *writer.lock().unwrap(), Kind::Repository, &data)?;
                 continue;
             }
             Kind::NeedBlobs => send_blobs(&writer, root, tree, wire::from_json(&data)?)?,
@@ -298,6 +309,19 @@ fn project_root(from: &Path) -> Option<PathBuf> {
         from.ancestors().find(|d| names.iter().any(|n| d.join(n).is_file())).map(Path::to_path_buf)
     };
     has(&["lakefile.toml", "lakefile.lean"]).or_else(|| has(&["lean-toolchain"]))
+}
+
+/// The commit and the tracked files, for programs on the server that ask Git for them. Nothing else of
+/// the repository leaves the pod: its configuration may hold access tokens.
+fn repository(root: &Path) -> Option<Vec<u8>> {
+    let git = |args: &[&str]| {
+        let out =
+            Command::new("git").arg("-C").arg(root).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output();
+        out.ok().filter(|o| o.status.success()).map(|o| o.stdout)
+    };
+    let files = git(&["ls-files", "--stage", "-z"])?;
+    let commit = git(&["rev-parse", "--verify", "-q", "HEAD"]).unwrap_or_else(|| b"\n".to_vec());
+    Some([commit, files].concat())
 }
 
 fn extra_files(args: &[String], cwd: &Path, root: &Path, projectless: bool) -> Result<Vec<Extra>> {

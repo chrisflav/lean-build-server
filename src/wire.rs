@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Mutex;
 
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 const MAX_FRAME: usize = 1 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,12 +45,14 @@ pub enum Kind {
     MoreInput,
     /// The first frame of a connection, which is short: version and token.
     Greeting,
+    /// The server asks for what `Hello::repository` names, and the client answers with it.
+    Repository,
 }
 
 impl Kind {
     fn from(byte: u8) -> Result<Kind> {
         use Kind::*;
-        const ALL: [Kind; 22] = [
+        const ALL: [Kind; 23] = [
             Hello,
             Manifest,
             Blob,
@@ -73,6 +75,7 @@ impl Kind {
             OutputClosed,
             MoreInput,
             Greeting,
+            Repository,
         ];
         ALL.get((byte as usize).wrapping_sub(1)).copied().with_context(|| format!("unknown frame kind {byte}"))
     }
@@ -171,6 +174,10 @@ pub struct Hello {
     pub extra: Vec<Extra>,
     #[serde(default)]
     pub tree: String,
+    /// Hash of what is known of the Git repository around the project: a line with the commit, empty
+    /// if there is none yet, and then the output of `git ls-files --stage -z`.
+    #[serde(default)]
+    pub repository: Option<String>,
     /// When the client began to look at its files, in nanoseconds by its clock.
     #[serde(default)]
     pub scanned: u64,

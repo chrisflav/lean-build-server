@@ -826,6 +826,43 @@ fn directories_and_links() {
 }
 
 #[test]
+fn programs_ask_git_for_the_tracked_files() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    let git = |script: &str| {
+        let who = "export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a";
+        let (code, text) = pod.run(&format!("{who}; {script}"));
+        assert_eq!(code, 0, "{text}");
+        text
+    };
+    let files = "lake env git ls-files 'T/*.lean'";
+    assert_ne!(pod.run(files).0, 0);
+    // A link in the place of the repository, left by a command from before there was one.
+    git("lake env sh -c 'mkdir /tmp/x; ln -s /tmp/x .git'; test ! -e .git");
+    git("git init -q; git add T/A.lean; git config http.extraHeader hidden");
+    assert_eq!(git(files), "T/A.lean\n");
+    assert_ne!(pod.run("lake env git rev-parse --verify -q HEAD").0, 0);
+    git("git add T; git commit -qm one");
+    assert_eq!(git(files), "T/A.lean\nT/B.lean\nT/C.lean\n");
+    assert_eq!(git("lake env git rev-parse HEAD --show-toplevel"), git("git rev-parse HEAD --show-toplevel"));
+    assert_eq!(git("echo > T/New.lean; lake env git ls-files -o T"), "T/New.lean\n");
+    assert_eq!(git("echo >> T/A.lean; lake env git ls-files -m T"), "T/A.lean\n");
+    // The configuration stays in the pod, and the repository is not the command's to change.
+    assert!(!git("lake env sh -c 'cat .git/config; git config -l' 2>&1 || true").contains("hidden"));
+    let before = git("git ls-files -s; git config -l; ls .git");
+    assert_ne!(pod.run("lake env git add T/New.lean").0, 0);
+    assert_ne!(pod.run("lake env rm -rf .git").0, 0);
+    assert_eq!(git("git ls-files -s; git config -l; ls .git"), before);
+    // A worktree, and a project that is not at the top of its repository.
+    git("git worktree add -q sub/tree; cd sub/tree; cp ../../lean-toolchain ../../lakefile.toml .; git rm -q T/B.lean; lake env true");
+    assert_eq!(git(&format!("cd sub/tree; {files}")), "T/A.lean\nT/C.lean\n");
+    git("mkdir -p sub/own/T; cd sub/own; cp ../../lean-toolchain ../../lakefile.toml .; echo > T/Z.lean; git add T; lake env true");
+    assert_eq!(git(&format!("cd sub/own; {files}")), "T/Z.lean\n");
+    git("rm -rf .git");
+    assert_ne!(pod.run(files).0, 0);
+}
+
+#[test]
 fn input_and_surroundings() {
     let server = Server::start(false);
     let pod = server.pod("a");
