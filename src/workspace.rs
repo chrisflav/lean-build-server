@@ -467,7 +467,7 @@ pub struct Blobs {
 }
 
 impl Blobs {
-    fn check(hash: &str) -> Result<()> {
+    pub fn check(hash: &str) -> Result<()> {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("bad hash {hash:?}");
         }
@@ -478,7 +478,7 @@ impl Blobs {
         self.dir.join(&hash[..2]).join(&hash[2..])
     }
 
-    fn has(&self, hash: &str) -> bool {
+    pub fn has(&self, hash: &str) -> bool {
         self.path(hash).is_file()
     }
 

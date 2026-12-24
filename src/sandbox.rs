@@ -1,10 +1,12 @@
 //! Running tools under bubblewrap, and the mapping between paths inside and outside.
 
+use crate::compile::Scratch;
 use crate::config::Config;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 /// Where every toolchain appears inside, so that traces do not depend on the machine.
 pub const TOOLCHAIN: &str = "/lean/toolchain";
@@ -40,6 +42,14 @@ pub struct View {
     pub packages: BTreeMap<String, PathBuf>,
     /// Single files elsewhere that the command named.
     pub extra: BTreeMap<String, PathBuf>,
+    /// What stands in for the project's Git repository, mounted read-only.
+    pub repository: Option<Arc<Repository>>,
+}
+
+pub struct Repository {
+    pub dir: Scratch,
+    /// Hash of what it was made from.
+    pub hash: String,
 }
 
 /// A path inside a [`View`], split for the functions of `safefs`.
@@ -181,6 +191,9 @@ impl Bwrap {
             Sight::Project | Sight::Declared => {
                 self.bind(false, &view.host, &view.root);
             }
+        }
+        if let Some(repository) = view.repository.as_ref().filter(|_| sight != Sight::Declared) {
+            self.bind(false, &repository.dir.0.join("git"), &format!("{}/.git", view.root));
         }
         if let Some(lake) = &view.lake {
             self.bind(false, lake, &format!("{}/.lake", view.root));

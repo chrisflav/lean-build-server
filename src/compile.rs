@@ -910,9 +910,9 @@ impl Compiler {
     }
 
     /// Digest of everything a saved state was made from: the header, the imports, and for a check,
-    /// which may read them, the other files of the project. Also the imports in the project, and
-    /// the latest change among them. The imports are those of the plan or, for a check, the ones
-    /// in the project now.
+    /// which may read them, the other files of the project and what is known of its repository. Also
+    /// the imports in the project, and the latest change among them. The imports are those of the
+    /// plan or, for a check, the ones in the project now.
     #[allow(clippy::type_complexity)]
     fn fits(&self, cmd: &Cmd, plan: &Plan, dir: &Path) -> Option<(String, BTreeMap<String, String>, SystemTime)> {
         let deps: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("state.deps")).ok()?).ok()?;
@@ -960,6 +960,7 @@ impl Compiler {
                 tree.remove(rel);
             }
             h.update(wire::tree_digest(&tree).as_bytes());
+            h.update(cmd.view.repository.as_ref().map_or("", |r| &r.hash).as_bytes());
         }
         Some((h.finalize().to_hex().to_string(), inputs, latest))
     }

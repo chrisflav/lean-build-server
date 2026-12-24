@@ -826,6 +826,82 @@ fn directories_and_links() {
 }
 
 #[test]
+fn programs_ask_git_for_the_tracked_files() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    let git = |script: &str| {
+        let who = "export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a";
+        let (code, text) = pod.run(&format!("{who}; {script}"));
+        assert_eq!(code, 0, "{text}");
+        text
+    };
+    let files = "lake env git ls-files 'T/*.lean'";
+    assert_ne!(pod.run(files).0, 0);
+    // A link in the place of the repository, left by a command from before there was one.
+    git("lake env sh -c 'mkdir /tmp/x; ln -s /tmp/x .git'; test ! -e .git");
+    git("git init -q; git add T/A.lean; git config http.extraHeader hidden");
+    assert_eq!(git(files), "T/A.lean\n");
+    assert_ne!(pod.run("lake env git rev-parse --verify -q HEAD").0, 0);
+    git("git add T; git commit -qm one");
+    assert_eq!(git(files), "T/A.lean\nT/B.lean\nT/C.lean\n");
+    assert_eq!(git("lake env git rev-parse HEAD --show-toplevel"), git("git rev-parse HEAD --show-toplevel"));
+    assert_eq!(git("echo > T/New.lean; lake env git ls-files -o T"), "T/New.lean\n");
+    assert_eq!(git("echo >> T/A.lean; lake env git ls-files -m T"), "T/A.lean\n");
+    // The configuration stays in the pod, and the repository is not the command's to change.
+    assert!(!git("lake env sh -c 'cat .git/config; git config -l' 2>&1 || true").contains("hidden"));
+    let before = git("git ls-files -s; git config -l; ls .git");
+    assert_ne!(pod.run("lake env git add T/New.lean").0, 0);
+    assert_ne!(pod.run("lake env rm -rf .git").0, 0);
+    assert_eq!(git("git ls-files -s; git config -l; ls .git"), before);
+    // A worktree, and a project that is not at the top of its repository.
+    git("git worktree add -q sub/tree; cd sub/tree; cp ../../lean-toolchain ../../lakefile.toml .; git rm -q T/B.lean; lake env true");
+    assert_eq!(git(&format!("cd sub/tree; {files}")), "T/A.lean\nT/C.lean\n");
+    git("mkdir -p sub/own/T; cd sub/own; cp ../../lean-toolchain ../../lakefile.toml .; echo > T/Z.lean; git add T; lake env true");
+    assert_eq!(git(&format!("cd sub/own; {files}")), "T/Z.lean\n");
+    // Started from where the stand-in has nothing.
+    git("cd .git/hooks; lake env true");
+    git("rm -rf .git");
+    assert_ne!(pod.run(files).0, 0);
+    let (code, text) = pod.run("git init -q --object-format=sha256; git add T; lake env true");
+    assert!(code == 0 && !text.contains("Git"), "{text}");
+    // Out of order, with which Git would be busy for long.
+    git("rm -rf .git; mkdir -p bin");
+    let list = "printf '100644 %040d 0\\tb\\000100644 %040d 0\\ta\\000' 1 1";
+    pod.write("bin/git", &format!("#!/bin/sh\ncase \"$*\" in *ls-files*) {list};; *) exit 1;; esac\n"));
+    let (code, text) = pod.run("chmod +x bin/git; PATH=$PWD/bin:$PATH lake env true");
+    assert!(code == 0 && text.contains("not in order"), "{text}");
+}
+
+#[test]
+fn a_saved_state_knows_the_tracked_files() {
+    let server = Server::start(false);
+    let pod = server.pod("a");
+    pod.write(
+        "T/A.lean",
+        "import Lean\nopen Lean Elab Command in\nelab \"tracked\" : command => do\n  \
+         let o ← IO.Process.output { cmd := \"git\", args := #[\"ls-files\", \"T\"] }\n  logInfo o.stdout\n",
+    );
+    pod.write("T/B.lean", "import T.A\n#eval (IO.sleep 2500 : IO Unit)\ntracked\n");
+    let check = "lake env lean T/B.lean";
+    let (code, text) = pod.run(&format!("git init -q; git add T/A.lean; lake build T.A; {check}"));
+    assert!(code == 0 && text.contains("T/A.lean") && !text.contains("T/C.lean"), "{text}");
+    server.wait_for("states_saved", 1);
+    let (_, text) = pod.run(&format!("echo '#eval 1' >> T/B.lean; {check}"));
+    assert!(text.contains("T/A.lean"), "{text}");
+    assert_eq!(server.count("resumed"), 1);
+    let (_, text) = pod.run(&format!("git add T/C.lean; {check}"));
+    assert!(text.contains("T/C.lean"), "{text}");
+    assert_eq!(server.count("resumed"), 1);
+    // A module that asks while it is built.
+    let ask =
+        "import Lean\nrun_cmd do\n  let o ← IO.Process.output { cmd := \"git\", args := #[\"ls-files\", \"T\"] }\n  \
+               Lean.logInfo o.stdout\n";
+    pod.write("T/D.lean", ask);
+    let (code, text) = pod.run("lake build T.D");
+    assert!(code == 0 && text.contains("T/C.lean"), "{text}");
+}
+
+#[test]
 fn input_and_surroundings() {
     let server = Server::start(false);
     let pod = server.pod("a");
